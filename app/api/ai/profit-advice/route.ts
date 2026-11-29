@@ -1,3 +1,4 @@
+import { aiMarketplace, aiProductReferences, aiReportMonth } from "../_lib/product-references";
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
 
@@ -17,8 +18,8 @@ export const dynamic = "force-dynamic";
 // БЕЗОПАСНОСТЬ:
 //   • TIMEWEB_AI_GATEWAY_KEY — серверный секрет, без NEXT_PUBLIC, в логи не пишем.
 //   • auth + активный тариф unlimited (449₽) проверяются ДО любого вызова Gateway.
-//   • в модель уходят ТОЛЬКО числовые агрегаты и короткие строки товаров —
-//     никаких e-mail, токенов, PII, сырых XLSX/PDF/отчётов.
+//   • в модель уходят числовые агрегаты, проверенный контекст и временные
+//     ссылки на товары. Соответствие названию и SKU хранится в запросе M-PROF.
 // ============================================================================
 
 // OpenAI-совместимый endpoint Timeweb AI Gateway (env Timeweb App Platform).
@@ -212,9 +213,9 @@ function sanitize(input: AnalyzeInput): SanitizedData {
     cost: Math.round(num(input.cost)),
     tax: Math.round(num(input.tax)),
     other: Math.round(num(input.other_expenses)),
-    marketplace: str(input.marketplace, 16) || "—",
+    marketplace: aiMarketplace(input.marketplace),
     fulfillmentMode: coerceFulfillment(input.fulfillmentMode),
-    period: str(input.period, 40),
+    period: aiReportMonth(input.period),
     productsWithoutCost: Math.round(num(input.productsWithoutCost)),
     products,
   };
@@ -222,7 +223,8 @@ function sanitize(input: AnalyzeInput): SanitizedData {
 
 // ---------- промпт ----------
 
-function buildPrompt(d: SanitizedData): { system: string; user: string } {
+function buildPrompt(d: SanitizedData) {
+  const productRefs = aiProductReferences(d.products);
   const r = d.revenue;
   const pct = (v: number) => (r > 0 ? Math.round((v / r) * 1000) / 10 : 0);
   const hasUpd = d.updServices !== 0 || d.updAgentFee !== 0;
@@ -269,12 +271,12 @@ function buildPrompt(d: SanitizedData): { system: string; user: string } {
     '  "verdict": "1–3 предложения простыми словами: главный вывод о прибыли",',
     '  "summary": "1–2 предложения: короткое резюме с ключевыми цифрами",',
     '  "profitLeaks": [ { "title": "на что уходят деньги (простыми словами)", "why": "почему это съедает прибыль, с цифрами", "action": "что конкретно сделать", "expectedEffect": "что это даст" } ],',
-    '  "skuInsights": [ { "name": "товар или группа товаров", "issue": "в чём проблема простыми словами", "action": "что сделать" } ],',
+    '  "skuInsights": [ { "name": "точный ref из списка товаров", "issue": "в чём проблема простыми словами", "action": "что сделать" } ],',
     '  "actionPlan": [ { "action": "конкретный шаг простыми словами", "expectedEffect": "что это даст" } ]',
     "}",
     "",
     "Ограничения по количеству: profitLeaks — 2–5 пунктов; actionPlan — 3–7 пунктов (план на ближайшие 7 дней, по приоритету);",
-    "skuInsights — только если есть данные по товарам, иначе пустой массив []. Все строки на русском, простым языком.",
+    "Для каждого товара в skuInsights скопируй его ref в name без изменений. Если данных по товарам нет, верни []. Пояснения пиши на русском, простым языком.",
     "Ограничения по длине (строго — это компактные карточки в UI): verdict — 1–2 коротких предложения (≤220 символов);",
     "summary — 1 предложение (≤160); title — ≤70; why/issue — ≤200; action — ≤160; expectedEffect — короткая фраза (≤90).",
   ].join("\n");
@@ -300,7 +302,7 @@ function buildPrompt(d: SanitizedData): { system: string; user: string } {
       прочее: { сумма: d.other, процентОтВыручки: pct(d.other) },
     },
     товаровБезСебестоимости: d.productsWithoutCost,
-    товары: d.products,
+    товары: productRefs.externalRows,
   };
 
   const user = [
@@ -308,7 +310,7 @@ function buildPrompt(d: SanitizedData): { system: string; user: string } {
     JSON.stringify(metrics),
   ].join("\n");
 
-  return { system, user };
+  return { system, user, productRefs };
 }
 
 // ---------- валидация ответа модели ----------
@@ -427,7 +429,7 @@ async function attemptGateway(
   key: string,
   data: SanitizedData
 ): Promise<AttemptResult> {
-  const { system, user } = buildPrompt(data);
+  const { system, user, productRefs } = buildPrompt(data);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), GATEWAY_TIMEOUT_MS);
 
@@ -526,7 +528,17 @@ async function attemptGateway(
   if (!aiDoc)
     return { ok: false, errorCode: "gateway_invalid_json", reason: "invalid_content", retryable: true };
 
-  return { ok: true, aiDoc };
+  const displayDoc = productRefs.restoreTextFields(aiDoc);
+  displayDoc.skuInsights = aiDoc.skuInsights.flatMap((insight) => {
+    const product = productRefs.get(insight.name);
+    if (!product) return [];
+    return [{
+      name: product.name || product.sku || "Товар без названия",
+      issue: productRefs.restoreText(insight.issue),
+      action: productRefs.restoreText(insight.action),
+    }];
+  });
+  return { ok: true, aiDoc: displayDoc };
 }
 
 /**
