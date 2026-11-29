@@ -98,6 +98,7 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
   it("analyze sends the same reference in loss rows and restores the local SKU", async () => {
     document = {
       diagnosis: { mainConclusion: "Убыток составляет 250 ₽" },
+      finalActions: [{ title: "Сверить расходы", action: "Проверить документы" }],
       skuAudit: [
         { sku: ref, name: ref, profit: -250, margin: -2.5, action: "Сверить расходы" },
         { sku: unknownRef, name: unknownRef, profit: 5, margin: 1 },
