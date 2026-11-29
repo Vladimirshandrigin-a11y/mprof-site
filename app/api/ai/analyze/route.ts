@@ -1,3 +1,4 @@
+import { aiMarketplace, aiProductReferences, aiReportMonth } from "../_lib/product-references";
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
 
@@ -14,8 +15,8 @@ export const dynamic = "force-dynamic";
 //   • TIMEWEB_AI_GATEWAY_KEY — серверный секрет, без NEXT_PUBLIC.
 //   • auth + план проверяются ДО любого вызова Gateway — токены не тратятся
 //     на free/single пользователей.
-//   • на вход принимаем ТОЛЬКО числовые агрегаты + короткие строки товаров;
-//     никаких XLSX/PDF/сырых отчётов в LLM не уходит.
+//   • в модель уходят числовые агрегаты, проверенный контекст и временные
+//     ссылки на товары. Соответствие названию и SKU хранится в запросе M-PROF.
 //   • любой сбой Gateway → rule-based fallback с source:"fallback";
 //     сайт не падает.
 // ============================================================================
@@ -281,7 +282,7 @@ function sanitizeInput(p: AnalyzeInput) {
         revenue: num(o.revenue),
         profit: num(o.profit),
         margin: num(o.margin),
-        marketplace: o.marketplace === "wb" ? "wb" : "ozon",
+        marketplace: aiMarketplace(o.marketplace),
       });
     }
   }
@@ -304,13 +305,12 @@ function sanitizeInput(p: AnalyzeInput) {
     salary: num(p.salary),
     netProfit: num(p.netProfit),
     productsWithoutCost: num(p.productsWithoutCost),
-    marketplace: p.marketplace === "wb" ? "wb" : "ozon",
+    marketplace: aiMarketplace(p.marketplace),
     mode:
       typeof p.mode === "string" && p.mode.trim()
         ? p.mode.trim().slice(0, 16)
         : "manual",
-    period:
-      typeof p.period === "string" ? p.period.trim().slice(0, 40) : "",
+    period: aiReportMonth(p.period),
     products,
     recentCalcs,
   };
@@ -1136,7 +1136,8 @@ function looseAiDoc(
 
 // ---------- строим промпт ----------
 
-function buildPrompt(d: SanitizedData): { system: string; user: string } {
+function buildPrompt(d: SanitizedData) {
+  const productRefs = aiProductReferences(d.products);
   // Точная схема ответа = контракт aiDoc (готовые данные 7 страниц).
   const schema = {
     diagnosis: {
@@ -1165,8 +1166,8 @@ function buildPrompt(d: SanitizedData): { system: string; user: string } {
     ],
     skuAudit: [
       {
-        sku: "артикул из переданных данных",
-        name: "название из переданных данных",
+        sku: "точный ref из списка товаров",
+        name: "тот же ref из списка товаров",
         problem: "проблема товара",
         profit: 0,
         margin: 0,
@@ -1204,7 +1205,7 @@ function buildPrompt(d: SanitizedData): { system: string; user: string } {
     "Требования к ответу:",
     "— Каждый вывод и риск привязывай к конкретной цифре (сумма в ₽ и/или доля % от выручки) из переданных данных.",
     "— moneyBreakdown: основные статьи расходов с суммой, долей % от выручки и коротким комментарием.",
-    "— skuAudit: бери ТОЛЬКО товары из переданного списка (их название/sku), не выдумывай новых. Если товаров нет — верни пустой массив skuAudit.",
+    "— skuAudit: скопируй один и тот же ref товара без изменений в sku и name. Используй только товары из списка. Если товаров нет, верни пустой массив skuAudit.",
     "— sevenDayPlan: ровно 7 пунктов (день 1..7). finalActions: ровно 3 приоритетных действия.",
     "— Никакого markdown, никаких пояснений вне JSON. Верни ровно один JSON-объект по схеме ниже.",
     "",
@@ -1235,15 +1236,15 @@ function buildPrompt(d: SanitizedData): { system: string; user: string } {
   if (d.salary > 0) userData.зарплата = d.salary;
   if (d.productsWithoutCost > 0)
     userData.товаров_без_себестоимости = d.productsWithoutCost;
-  if (d.products.length > 0) userData.товары_топ15 = d.products;
+  if (productRefs.externalRows.length > 0) userData.товары_топ15 = productRefs.externalRows;
   if (d.recentCalcs.length > 0) userData.последние_расчёты = d.recentCalcs;
 
   // Явно выделяем сигналы по товарам из уже переданного списка (не новые данные):
   // убыточные (profit<0) и низкомаржинальные (0≤margin<10).
-  const lossMaking = d.products.filter(
+  const lossMaking = productRefs.externalRows.filter(
     (p) => typeof p.profit === "number" && p.profit < 0
   );
-  const lowMargin = d.products.filter(
+  const lowMargin = productRefs.externalRows.filter(
     (p) => typeof p.margin === "number" && p.margin >= 0 && p.margin < 10
   );
   if (lossMaking.length > 0) userData.убыточные_товары = lossMaking;
@@ -1255,7 +1256,7 @@ function buildPrompt(d: SanitizedData): { system: string; user: string } {
     "\n\nСделай разбор и верни строго JSON по схеме " +
     "(diagnosis, moneyBreakdown, profitLeaks, skuAudit, risks, sevenDayPlan, finalActions).";
 
-  return { system, user };
+  return { system, user, productRefs };
 }
 
 // ============================================================================
@@ -1363,7 +1364,7 @@ export async function POST(req: NextRequest) {
   }
 
   // ── 5. Вызываем Timeweb AI Gateway (OpenAI-совместимый /chat/completions) ──
-  const { system, user } = buildPrompt(data);
+  const { system, user, productRefs } = buildPrompt(data);
   devLog("endpoint called → Gateway", {
     products: data.products.length,
     recentCalcs: data.recentCalcs.length,
@@ -1525,8 +1526,18 @@ export async function POST(req: NextRequest) {
   // ПРИОРИТЕТНЫЙ контракт (aiDoc): готовые данные 7 страниц от модели. Разбор и
   // тексты — от AI; рендерит их фронт как «книжку». healthScore/legacy-поля
   // остаются от детерминированного расчёта (для совместимости старого кокпита).
-  const aiDoc = normalizeAiDoc(parsed);
-  if (aiDoc) {
+  const normalizedAiDoc = normalizeAiDoc(parsed);
+  if (normalizedAiDoc) {
+    const aiDoc = productRefs.restoreTextFields(normalizedAiDoc);
+    aiDoc.skuAudit = normalizedAiDoc.skuAudit.flatMap((row) => {
+      const product = productRefs.get(row.sku, row.name);
+      if (!product) return [];
+      return [{
+        ...productRefs.restoreTextFields(row),
+        name: product.name || product.sku || "Товар без названия",
+        sku: product.sku || "",
+      }];
+    });
     devLog("parse success: aiDoc", {
       money: aiDoc.moneyBreakdown.length,
       leaks: aiDoc.profitLeaks.length,
@@ -1552,7 +1563,8 @@ export async function POST(req: NextRequest) {
 
   // Прежний формат { summary, pages } → структурированная книжка (на случай,
   // если модель вернула старую схему). Числа — детерминированные.
-  const analysis = normalizeAnalysisDoc(parsed);
+  const normalizedAnalysis = normalizeAnalysisDoc(parsed);
+  const analysis = normalizedAnalysis && productRefs.restoreTextFields(normalizedAnalysis);
   if (analysis) {
     devLog("parse success: analysis", {
       pages: analysis.pages.length,
@@ -1599,8 +1611,18 @@ export async function POST(req: NextRequest) {
   }
 
   // Старый строгий формат (на случай, если модель вернула прежнюю схему).
-  const result = normalizeAiResult(parsed);
-  if (result) {
+  const normalizedResult = normalizeAiResult(parsed);
+  if (normalizedResult) {
+    const result = productRefs.restoreTextFields(normalizedResult);
+    result.productRisks = normalizedResult.productRisks.flatMap((risk) => {
+      const product = productRefs.get(risk.sku, risk.name);
+      if (!product) return [];
+      return [{
+        ...productRefs.restoreTextFields(risk),
+        name: product.name || product.sku || "Товар без названия",
+        sku: product.sku,
+      }];
+    });
     devLog("parse success: legacy schema");
     // Привязываем aiDoc, чтобы фронт показал это как настоящий AI, а не fallback.
     const aiDocFromLegacy = looseAiDoc(data, {
@@ -1619,7 +1641,7 @@ export async function POST(req: NextRequest) {
   }
 
   // 2) Не JSON, но осмысленный текст — это НЕ ошибка: показываем как AI-аналитику.
-  const freeText = sanitizeFreeText(content);
+  const freeText = productRefs.restoreText(sanitizeFreeText(content));
   if (freeText) {
     devWarn("модель вернула текст вместо JSON — показываем как AI-аналитику");
     const fromText = buildFromText(data, freeText);
