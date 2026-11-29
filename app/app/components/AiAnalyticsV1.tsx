@@ -40,12 +40,7 @@ type AiDoc = {
 
 type ApiResponse = {
   source?: string;
-  model?: string;
   aiDoc?: Partial<AiDoc>;
-  /** Безопасный код ошибки Gateway (при source: "timeweb_gateway_error"). */
-  errorCode?: string;
-  /** true → временный сбой, можно один раз тихо повторить на клиенте. */
-  retryable?: boolean;
 };
 
 /** Схема доставки — выбирается ПОЛЬЗОВАТЕЛЕМ вручную (обязательно, перед запуском
@@ -71,10 +66,6 @@ function isFulfillmentMode(v: string): v is FulfillmentMode {
     v === "unknown"
   );
 }
-
-// Один тихий авто-повтор на клиенте — только если backend сам сообщил, что сбой
-// временный (retryable). Основной retry живёт на backend; это лишь подстраховка.
-const AUTO_RETRY_DELAY_MS = 900;
 
 type Props = {
   /** Готовая безопасная подпись агрегатов (тело запроса). "" → данных нет. */
@@ -117,17 +108,16 @@ export function AiAnalyticsV1({
 }: Props) {
   const [status, setStatus] = useState<Status>("idle");
   const [doc, setDoc] = useState<AiDoc | null>(null);
+  const [retryAfter, setRetryAfter] = useState<number | null>(null);
 
-  // Управление гонкой запросов и одноразовым авто-повтором на клиенте.
+  // Ответы от устаревших загрузок не обновляют интерфейс.
   const reqIdRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
-  const autoRetriedRef = useRef(false);
-  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Единая загрузка AI-анализа: используется и при первом рендере (useEffect),
   // и по кнопке «Повторить анализ». Зависит только от hasPremium/payloadSig.
   const loadAiAdvice = useCallback(
-    async (opts?: { isAutoRetry?: boolean }) => {
+    async () => {
       // Без премиума, без данных ИЛИ пока схема доставки не выбрана — запрос не
       // уходит (сервер тоже проверяет премиум/данные). "unknown" = «не выбрано».
       if (!hasPremium || !payloadSig || fulfillmentManual === "unknown") {
@@ -136,23 +126,16 @@ export function AiAnalyticsV1({
         return;
       }
 
-      // Новый запрос отменяет предыдущий и таймер авто-повтора; получает свой
-      // id — ответы устаревших запросов игнорируются (защита от гонок/циклов).
       controllerRef.current?.abort();
-      if (retryTimerRef.current) {
-        clearTimeout(retryTimerRef.current);
-        retryTimerRef.current = null;
-      }
-      // Ручной/первичный запуск восстанавливает право на один авто-повтор.
-      if (!opts?.isAutoRetry) autoRetriedRef.current = false;
 
       const controller = new AbortController();
       controllerRef.current = controller;
       const reqId = ++reqIdRef.current;
-      const isCurrent = () => reqId === reqIdRef.current;
+      const isCurrent = () => reqId === reqIdRef.current && !controller.signal.aborted;
 
       setStatus("loading");
       setDoc(null);
+      setRetryAfter(null);
 
       try {
         // Токен берём прямо перед запросом — сервер верифицирует его сам.
@@ -173,6 +156,10 @@ export function AiAnalyticsV1({
         });
         if (!isCurrent()) return;
         if (!res.ok) {
+          const seconds = Number(res.headers.get("retry-after"));
+          if (res.status === 429 && Number.isInteger(seconds) && seconds > 0) {
+            setRetryAfter(seconds);
+          }
           setStatus("error");
           return;
         }
@@ -198,21 +185,6 @@ export function AiAnalyticsV1({
           return;
         }
 
-        // Честное «временно недоступно». Один тихий авто-повтор — ТОЛЬКО если
-        // backend пометил сбой временным (retryable) и мы ещё не повторяли.
-        // Остаёмся в loading, чтобы не показать ошибку раньше времени.
-        const canAutoRetry =
-          json.source === "timeweb_gateway_error" &&
-          json.retryable === true &&
-          !autoRetriedRef.current;
-        if (canAutoRetry) {
-          autoRetriedRef.current = true;
-          retryTimerRef.current = setTimeout(() => {
-            retryTimerRef.current = null;
-            void loadAiAdvice({ isAutoRetry: true });
-          }, AUTO_RETRY_DELAY_MS);
-          return;
-        }
         setStatus("error");
       } catch (e) {
         // Abort из-за нового запроса/размонтирования — это не ошибка для UI.
@@ -223,17 +195,15 @@ export function AiAnalyticsV1({
     [hasPremium, payloadSig, fulfillmentManual]
   );
 
-  // Первичная загрузка + перезапуск при смене премиума/данных. На размонтирование
-  // или смену входов — отменяем активный запрос и таймер авто-повтора.
+  // Отменяем клиентское ожидание на размонтировании и при смене входов.
   useEffect(() => {
-    void loadAiAdvice();
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) void loadAiAdvice();
+    });
     return () => {
-      reqIdRef.current++; // инвалидируем текущий запрос
+      cancelled = true;
       controllerRef.current?.abort();
-      if (retryTimerRef.current) {
-        clearTimeout(retryTimerRef.current);
-        retryTimerRef.current = null;
-      }
     };
   }, [loadAiAdvice]);
 
@@ -302,8 +272,9 @@ export function AiAnalyticsV1({
         </span>
         <p className="aiv1-state-title">AI-аналитика временно недоступна</p>
         <p className="aiv1-state-note">
-          Попробуйте повторить анализ. Если сервис Timeweb отвечает с задержкой,
-          обычно помогает повторная попытка.
+          {retryAfter === null
+            ? "Попробуйте повторить анализ позже."
+            : `AI-запрос уже отправлен. Попробуйте снова через ${retryAfter} с.`}
         </p>
         <button
           type="button"

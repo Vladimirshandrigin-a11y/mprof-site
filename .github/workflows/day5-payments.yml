@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [mprof-production]
   push:
-    branches: [fix/day5-payment-intents-2026-11-25]
+    branches: [fix/day5-payment-intents-2026-11-25, codex/luna-release-integration]
   workflow_dispatch:
 
 permissions:
@@ -32,6 +32,7 @@ jobs:
       NEXT_PUBLIC_SUPABASE_URL: https://example.supabase.co
       NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: isolated-ci-publishable-key
       MPROF_CALCULATION_EDITS_ENABLED: "false"
+      TIMEWEB_AI_MODEL: openai/gpt-6-luna
       NEXT_TELEMETRY_DISABLED: "1"
     steps:
       - uses: actions/checkout@v4
