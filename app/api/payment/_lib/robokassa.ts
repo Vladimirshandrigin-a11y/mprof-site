@@ -8,46 +8,21 @@ const XML_NAMESPACE = "http://merchant.roboxchange.com/WebService/";
 const KNOWN_FIELDS = new Set(["Result/Code", "State/Code", "Info/OutSum", "Info/OutCurrLabel", "Info/OpKey"]);
 const MAX_RESPONSE_BYTES = 32 * 1024;
 
-type Config = {
+export type RobokassaConfig = {
   merchant: string;
   password1: string;
   password2: string;
   mode: "test" | "live";
 };
 
-type Invoice = { subscriptionId: string; invId: number; plan: PaymentPlan };
-type VerifiedPayment = Invoice & { paymentId: string; operationKey: string; amountKopecks: number };
+export type RobokassaInvoice = { subscriptionId: string; invId: number; plan: PaymentPlan };
+type VerifiedPayment = RobokassaInvoice & { paymentId: string; operationKey: string; amountKopecks: number };
 
 export interface RobokassaOrders {
-  // Allocate and persist once per existing subscription/order. Both identifiers are unique
-  // within the merchant, and the store must isolate test invoices from live invoices.
-  claimInvoice(order: { subscriptionId: string; userId: string; plan: PaymentPlan }): Promise<Invoice>;
-  findInvoice(invId: number): Promise<Invoice | null>;
+  findInvoice(invId: number): Promise<RobokassaInvoice | null>;
   // Commit the provider key and the existing entitlement mutation in one transaction.
   // A conflict must fail; only an identical previously committed payment is a duplicate.
   grantOnce(payment: VerifiedPayment): Promise<"granted" | "duplicate">;
-}
-
-export type VerifiedRobokassaRefund = {
-  requestId: string;
-  paymentId: string;
-  operationKey: string;
-  amountKopecks: number;
-};
-
-export interface RobokassaRefunds {
-  // Only a terminal success reconciled with the provider can reach this boundary.
-  applyOnce(refund: VerifiedRobokassaRefund): Promise<"applied" | "duplicate" | "manual_review">;
-}
-
-export type NpdReceipt =
-  | { status: "pending" | "manual_review" }
-  | { status: "confirmed"; receiptId: string };
-
-export interface NpdReceipts {
-  // One durable key per sale or verified refund; amounts are gross, in kopecks.
-  reconcileSale(payment: VerifiedPayment): Promise<NpdReceipt>;
-  reconcileRefund(refund: VerifiedRobokassaRefund): Promise<NpdReceipt>;
 }
 
 function hash(parts: (string | number)[]): string {
@@ -135,29 +110,27 @@ async function readResponse(response: Response): Promise<string> {
   }
 }
 
-export function createRobokassaAdapter(config: Config, orders: RobokassaOrders, request = fetch) {
+export function robokassaCheckoutUrl({ merchant, password1, mode }: RobokassaConfig, invoice: RobokassaInvoice): URL {
+  if (!validInvId(invoice.invId)) throw new Error("Invalid Robokassa invoice");
+  const pricing = PLAN_PRICING[invoice.plan];
+  const outSum = pricing.amount.toFixed(2);
+  const checkout = new URL(CHECKOUT);
+  checkout.search = new URLSearchParams({
+    MerchantLogin: merchant,
+    OutSum: outSum,
+    InvId: String(invoice.invId),
+    Description: pricing.description.replace(/[—()]/g, "").replace(/ +/g, " "),
+    SignatureValue: hash([merchant, outSum, invoice.invId, password1]),
+  }).toString();
+  if (mode === "test") checkout.searchParams.set("IsTest", "1");
+  return checkout;
+}
+
+export function createRobokassaAdapter(config: RobokassaConfig, orders: RobokassaOrders, request = fetch) {
   if (!/^[\w.-]{1,80}$/.test(config.merchant) || !config.password1 || !config.password2
     || config.password1 === config.password2) throw new Error("Invalid Robokassa configuration");
-  const { merchant, password1, password2, mode } = config;
+  const { merchant, password2, mode } = config;
   return {
-    async createCheckout(order: { subscriptionId: string; userId: string; plan: PaymentPlan }) {
-      const invoice = await orders.claimInvoice(order);
-      if (!validInvId(invoice.invId) || invoice.plan !== order.plan || invoice.subscriptionId !== order.subscriptionId) {
-        throw new Error("Robokassa invoice binding mismatch");
-      }
-      const pricing = PLAN_PRICING[invoice.plan];
-      const outSum = pricing.amount.toFixed(2);
-      const checkout = new URL(CHECKOUT);
-      checkout.search = new URLSearchParams({
-        MerchantLogin: merchant,
-        OutSum: outSum,
-        InvId: String(invoice.invId),
-        Description: pricing.description.replace(/[—()]/g, "").replace(/ +/g, " "),
-        SignatureValue: hash([merchant, outSum, invoice.invId, password1]),
-      }).toString();
-      if (mode === "test") checkout.searchParams.set("IsTest", "1");
-      return checkout;
-    },
     async confirmResult(fields: URLSearchParams): Promise<
       { status: "rejected" | "retry" | "test_only" } | { status: "ack"; body: string }
     > {

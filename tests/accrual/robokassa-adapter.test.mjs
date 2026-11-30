@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { robokassa } from "./helpers/modules.mjs";
 
-const { createRobokassaAdapter } = robokassa;
+const { createRobokassaAdapter, robokassaCheckoutUrl } = robokassa;
 
 const config = { merchant: "synthetic-only", password1: "fake-create", password2: "fake-result", mode: "live" };
 const single = { subscriptionId: "s1", userId: "u1", plan: "single" };
@@ -26,15 +26,11 @@ function fixture({ mode = config.mode, response = stateXml(), failGrant = false 
   const invoices = new Map();
   const grants = new Map();
   const calls = [];
+  function createCheckout({ subscriptionId, plan }) {
+    if (!invoices.has(subscriptionId)) invoices.set(subscriptionId, { subscriptionId, plan, invId: invoices.size + 1 });
+    return robokassaCheckoutUrl({ ...config, mode }, invoices.get(subscriptionId));
+  }
   const store = {
-    async claimInvoice({ subscriptionId, userId, plan }) {
-      if (!invoices.has(subscriptionId)) {
-        invoices.set(subscriptionId, { subscriptionId, userId, plan, invId: invoices.size + 1 });
-      }
-      const invoice = invoices.get(subscriptionId);
-      if (invoice.userId !== userId) throw new Error("wrong owner");
-      return invoice;
-    },
     async findInvoice(invId) {
       return [...invoices.values()].find((i) => i.invId === invId) ?? null;
     },
@@ -54,12 +50,12 @@ function fixture({ mode = config.mode, response = stateXml(), failGrant = false 
     calls.push({ url, options });
     return new Response(response);
   });
-  return { adapter, calls, grants };
+  return { adapter, createCheckout, calls, grants };
 }
 
 test("checkout uses signed server prices and reuses the stored invoice on parallel retries", async () => {
-  const { adapter } = fixture({ mode: "test" });
-  const urls = await Promise.all([adapter.createCheckout(single), adapter.createCheckout(single), adapter.createCheckout(unlimited)]);
+  const { createCheckout } = fixture({ mode: "test" });
+  const urls = await Promise.all([createCheckout(single), createCheckout(single), createCheckout(unlimited)]);
   assert.equal(urls[0].href, urls[1].href);
   assert.equal(urls[0].origin, "https://auth.robokassa.ru");
   assert.equal(urls[0].searchParams.get("IsTest"), "1");
@@ -68,13 +64,11 @@ test("checkout uses signed server prices and reuses the stored invoice on parall
   assert.equal(urls[0].searchParams.get("SignatureValue"), digest("synthetic-only:149.00:1:fake-create"));
   assert.equal(urls[2].searchParams.get("InvId"), "2");
   assert.equal(urls[2].searchParams.get("OutSum"), "449.00");
-  await assert.rejects(adapter.createCheckout({ ...single, userId: "unexpected" }), /wrong owner/);
-  await assert.rejects(adapter.createCheckout({ ...single, plan: "unlimited" }), /binding mismatch/);
 });
 
 test("ResultURL validates the raw signature and the server-side invoice before lookup", async () => {
-  const { adapter, calls } = fixture();
-  await adapter.createCheckout(single);
+  const { adapter, createCheckout, calls } = fixture();
+  await createCheckout(single);
   const duplicate = notice(1, "149.00");
   duplicate.append("OutSum", "149.00");
   const unsupportedFields = notice(1, "149.00");
@@ -90,8 +84,8 @@ test("ResultURL validates the raw signature and the server-side invoice before l
 });
 
 test("concurrent and retried deliveries acknowledge one grant through the order store", async () => {
-  const { adapter, calls, grants } = fixture();
-  await adapter.createCheckout(single);
+  const { adapter, createCheckout, calls, grants } = fixture();
+  await createCheckout(single);
   const deliveries = Array.from({ length: 8 }, () => adapter.confirmResult(notice(1, "149.000000")));
   for (const response of await Promise.all(deliveries)) assert.deepEqual(response, { status: "ack", body: "OK1" });
   assert.equal(grants.size, 1);
@@ -104,15 +98,15 @@ test("concurrent and retried deliveries acknowledge one grant through the order 
 });
 
 test("449 ₽ verifies without access to the single-payment order or provider history", async () => {
-  const { adapter, grants } = fixture({ response: stateXml({ amount: "449.00" }) });
-  await adapter.createCheckout(unlimited);
+  const { adapter, createCheckout, grants } = fixture({ response: stateXml({ amount: "449.00" }) });
+  await createCheckout(unlimited);
   assert.deepEqual(await adapter.confirmResult(notice(1, "449")), { status: "ack", body: "OK1" });
   assert.equal(grants.get("robokassa:synthetic-only:1").plan, "unlimited");
 });
 
 test("test callbacks never call OpStateExt and never grant rights", async () => {
-  const { adapter, calls, grants } = fixture({ mode: "test" });
-  await adapter.createCheckout(single);
+  const { adapter, createCheckout, calls, grants } = fixture({ mode: "test" });
+  await createCheckout(single);
   assert.deepEqual(await adapter.confirmResult(notice(1, "149.00")), { status: "test_only" });
   assert.equal(calls.length, 0);
   assert.equal(grants.size, 0);
@@ -126,8 +120,8 @@ test("provider pending, ambiguous responses and mismatched amount or currency ca
     [stateXml({ currency: "USD" }), "rejected"],
     [stateXml({ key: "" }), "rejected"],
   ]) {
-    const { adapter, grants } = fixture({ response });
-    await adapter.createCheckout(single);
+    const { adapter, createCheckout, grants } = fixture({ response });
+    await createCheckout(single);
     assert.deepEqual(await adapter.confirmResult(notice(1, "149.00")), { status });
     assert.equal(grants.size, 0);
   }
@@ -141,8 +135,8 @@ test("unreadable or unsafe provider XML and storage errors acknowledge no paymen
     { response: "<malformed>" },
     { failGrant: true },
   ]) {
-    const { adapter, grants } = fixture(options);
-    await adapter.createCheckout(single);
+    const { adapter, createCheckout, grants } = fixture(options);
+    await createCheckout(single);
     await assert.rejects(adapter.confirmResult(notice(1, "149.00")));
     assert.equal(grants.size, 0);
   }
