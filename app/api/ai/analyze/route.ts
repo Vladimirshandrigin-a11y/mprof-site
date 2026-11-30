@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
+import { claimAiRequest, finishAiRequest } from "../_lib/request-guard";
 
 // LLM-вызов требует Node-рантайма (серверный ключ, произвольные заголовки).
 export const runtime = "nodejs";
@@ -1296,7 +1297,9 @@ export async function POST(req: NextRequest) {
   // ── 3. Читаем и санируем тело запроса ────────────────────────────────────
   let rawBody: AnalyzeInput;
   try {
-    rawBody = (await req.json()) as AnalyzeInput;
+    const body: unknown = await req.json();
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("expected object");
+    rawBody = body as AnalyzeInput;
   } catch {
     aiLog("final source", { source: "none", reason: "bad_request_body_400" });
     return NextResponse.json(
@@ -1379,7 +1382,11 @@ export async function POST(req: NextRequest) {
     maxTokens: MAX_TOKENS,
   });
 
+  const admission = await claimAiRequest(auth, "analyze", MODEL, data);
+  if (!admission.ok) return admission.response;
+
   let upstream: Response;
+  let rawText: string;
   const controller = new AbortController();
   // reasoning-моделям нужно время на «рассуждение» — даём запас по таймауту.
   const timeout = setTimeout(() => controller.abort(), 45000);
@@ -1402,8 +1409,10 @@ export async function POST(req: NextRequest) {
         ],
       }),
       cache: "no-store",
+      redirect: "error",
       signal: controller.signal,
     });
+    rawText = await upstream.text();
   } catch (e) {
     const isTimeout = e instanceof Error && e.name === "AbortError";
     const msg = e instanceof Error ? e.message : "сеть недоступна";
@@ -1422,8 +1431,6 @@ export async function POST(req: NextRequest) {
   }
 
   // ── 6. Разбираем ответ Gateway ───────────────────────────────────────────
-  const rawText = await upstream.text();
-
   // Безопасная диагностика без секретов (видна и в production): факт ответа
   // Gateway, его HTTP-статус и ok. ВАЖНО: это НЕ финальный source — реальным
   // источником "timeweb_gateway" считаем только распознанный контент ниже
@@ -1538,6 +1545,7 @@ export async function POST(req: NextRequest) {
     });
     const base = buildFallback(data);
     aiLog("final source", { source: "timeweb_gateway", reason: "aiDoc" });
+    await finishAiRequest(auth, admission.token);
     return NextResponse.json({
       ok: true,
       ...base,
@@ -1585,6 +1593,7 @@ export async function POST(req: NextRequest) {
       source: "timeweb_gateway",
       reason: aiDocFromAnalysis ? "analysis->aiDoc" : "analysis_no_content",
     });
+    await finishAiRequest(auth, admission.token);
     return NextResponse.json({
       ok: true,
       ...base,
@@ -1611,6 +1620,7 @@ export async function POST(req: NextRequest) {
       source: "timeweb_gateway",
       reason: aiDocFromLegacy ? "legacy->aiDoc" : "legacy_no_content",
     });
+    await finishAiRequest(auth, admission.token);
     return NextResponse.json({
       ok: true,
       ...result,
@@ -1630,6 +1640,7 @@ export async function POST(req: NextRequest) {
       source: "timeweb_gateway",
       reason: aiDocFromFree ? "freeText->aiDoc" : "freeText_no_content",
     });
+    await finishAiRequest(auth, admission.token);
     return NextResponse.json({
       ok: true,
       ...fromText,

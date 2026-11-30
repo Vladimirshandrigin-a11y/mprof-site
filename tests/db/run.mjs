@@ -66,6 +66,8 @@ const tsc = spawnSync(
     "app/analytics/browser.ts",
     "app/api/metrika/session/route.ts",
     "app/api/metrika/view/route.ts",
+    "app/api/ai/analyze/route.ts",
+    "app/api/ai/profit-advice/route.ts",
     "app/api/cloud/calculation-operations/route.ts",
     "app/api/cloud/calculations/route.ts",
     "app/api/cloud/financial-summary/route.ts",
