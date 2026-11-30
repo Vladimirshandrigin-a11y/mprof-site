@@ -7,6 +7,20 @@ export const CHOICE_ENABLED = process.env.NEXT_PUBLIC_MPROF_METRIKA_ENABLED === 
 const PATHS = new Set(["/", "/app", "/offer", "/privacy", "/contacts"]);
 const REFERRERS = new Set(["yandex.ru", "ya.ru", "www.yandex.ru", "google.com", "www.google.com",
   "www.google.ru", "vk.com", "t.me", "www.bing.com", "duckduckgo.com"]);
+const VK_LAUNCH_CAMPAIGN = {
+  utm_source: new Set(["vk"]),
+  utm_medium: new Set(["organic_social"]),
+  utm_campaign: new Set(["mprof_launch_14d"]),
+  utm_content: new Set([
+    "v15_revenue_to_profit_9x16", "v30_manual_calculator_9x16", "v60_two_products_9x16",
+    "b01_revenue_profit_1x1", "b01_revenue_profit_4x5", "b01_revenue_profit_9x16",
+    "b02_ozon_question_1x1", "b02_ozon_question_4x5", "b02_ozon_question_9x16",
+    "b03_same_revenue_1x1", "b03_same_revenue_4x5", "b03_same_revenue_9x16",
+    "b04_expense_breakdown_1x1", "b04_expense_breakdown_4x5", "b04_expense_breakdown_9x16",
+    "b05_free_first_1x1", "b05_free_first_4x5", "b05_free_first_9x16",
+  ]),
+  utm_term: new Set<string>(),
+};
 const CAMPAIGN_VALUES = new Set((process.env.NEXT_PUBLIC_MPROF_METRIKA_CAMPAIGN_VALUES ?? "")
   .split(",").filter((value) => /^[a-z0-9][a-z0-9_.-]{0,47}$/.test(value)));
 
@@ -41,7 +55,8 @@ export function attributionOf(value: unknown, approved: ReadonlySet<string> = CA
   for (const field of ATTRIBUTION_FIELDS) {
     const item = source[field];
     if (typeof item !== "string") continue;
-    if (field === "yclid" ? /^[1-9][0-9]{14,19}$/.test(item) : approved.has(item)) result[field] = item;
+    if (field === "yclid" ? /^[1-9][0-9]{14,19}$/.test(item)
+      : VK_LAUNCH_CAMPAIGN[field].has(item) || approved.has(item)) result[field] = item;
   }
   return result;
 }
