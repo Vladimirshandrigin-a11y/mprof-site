@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { PLAN_PRICING, isYooKassaConfigured, createYooKassaPayment,
   getYooKassaPayment, type PaymentPlan } from "../_lib/yookassa";
+import { robokassaCheckoutUrl } from "../_lib/robokassa";
+import { claimRobokassaInvoice, robokassaConfig } from "../_lib/robokassa-store";
 import { getSupabaseAdmin } from "../_lib/supabase-admin";
 import { PAYMENT_INTENT_ID, paymentMatchesIntent, safeConfirmationUrl,
   type PaymentIntentClaim } from "../_lib/payment-intent";
@@ -20,7 +22,17 @@ export async function POST(req: NextRequest) {
     return response(400, { ok: false, code: "invalid_intent" });
   const plan: PaymentPlan = body.plan;
   const intentId = body.intentId.toLowerCase();
-  if (!isYooKassaConfigured()) return response(503, { ok: false, code: "yookassa_not_configured" });
+  const provider = process.env.MPROF_PAYMENT_PROVIDER ?? "yookassa";
+  if (provider !== "yookassa" && provider !== "robokassa") return response(503, {
+    ok: false, code: "checkout_unavailable",
+  });
+  const robo = provider === "robokassa" ? robokassaConfig() : null;
+  if (provider === "robokassa" && (!robo || (robo.mode === "live" && process.env.ROBOKASSA_NPD_READY !== "true"))) {
+    return response(503, { ok: false, code: "checkout_unavailable" });
+  }
+  if (provider === "yookassa" && !isYooKassaConfigured()) return response(503, {
+    ok: false, code: "yookassa_not_configured",
+  });
   const admin = getSupabaseAdmin();
   if (!admin) return response(503, { ok: false, code: "service_role_missing" });
   const token = (req.headers.get("authorization") || "").match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
@@ -28,6 +40,18 @@ export async function POST(req: NextRequest) {
   const { data: user, error: authError } = await admin.auth.getUser(token);
   if (authError || !user.user) return response(401, { ok: false, code: "unauthorized" });
   const userId = user.user.id;
+  if (robo) {
+    try {
+      const claim = await claimRobokassaInvoice(admin, robo, userId, intentId, plan);
+      if (!claim.ok) return response(409, { ok: false, code: claim.reason });
+      const common = { subscriptionId: claim.invoice.subscriptionId, intentId, plan, amount: PLAN_PRICING[plan].amount };
+      if (claim.paid) return response(200, { ok: true, code: "payment_succeeded", status: "succeeded", ...common });
+      return response(200, { ok: true, status: "pending",
+        confirmationUrl: robokassaCheckoutUrl(robo, claim.invoice).href, ...common });
+    } catch {
+      return response(503, { ok: false, code: "payment_intent_unavailable" });
+    }
+  }
   const siteUrl = process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, "") || "http://localhost:3000";
   const { data, error } = await admin.rpc("claim_payment_intent", {
     p_user_id: userId, p_intent_id: intentId, p_plan: plan, p_site_url: siteUrl,
