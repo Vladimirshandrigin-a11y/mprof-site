@@ -6,7 +6,10 @@ import { installFetch, SERVICE_KEY, SUPABASE_URL, userJwt } from "./helpers/fetc
 
 const { freshDb } = payTestEnv();
 const migrations = [
+  read("supabase/migrations/20260928_calculation_operations.sql"),
   read("supabase/migrations/20261125155702_payment_intents.sql"),
+  read("supabase/migrations/20261127172250_day6_metrika_outbox.sql"),
+  read("supabase/migrations/20261129100827_ai_request_guard.sql"),
   read("supabase/migrations/20261130142152_robokassa_checkout.sql"),
 ];
 const create = buildRequire("./api/payment/create/route.js");
@@ -141,6 +144,7 @@ test("checkout is gated and one invoice survives concurrent retries, account and
 
 test("verified callbacks issue one 149 ₽ credit and preserve the same invoice after a lost commit response", async () => {
   const u = await db.user(), intentId = randomUUID();
+  await (await db.service()).query("select public.register_metrika_consent($1,'1123456789012345678',null)", [u]);
   const order = await checkout(u, intentId);
   const id = order.invId;
   state.operations.set(String(id), { state: 50, total: 149, key: "robo-single" });
@@ -157,6 +161,8 @@ test("verified callbacks issue one 149 ₽ credit and preserve the same invoice 
   const retries = await Promise.all(Array.from({ length: 7 }, () => result(id)));
   assert.deepEqual(await Promise.all(retries.map((res) => res.text())), Array(7).fill(`OK${id}`));
   assert.ok(await db.holds("(select count(*) = 1 from public.single_payment_activations)"));
+  const events = await db.main.query("select name from public.metrika_events where user_id=$1 order by name", [u]);
+  assert.deepEqual(events.rows.map(({ name }) => name), ["checkout_started", "payment_confirmed", "purchase_149"]);
   assert.equal((await checkout(u, intentId)).body.code, "payment_succeeded");
   assert.equal((await db.subRow(order.body.subscriptionId)).provider_payment_id, `robokassa:${merchant}:${id}`);
 });
