@@ -50,6 +50,7 @@ const SOURCES = [
   "app/app/lib/access-status.ts",
   "app/app/lib/api-access.ts",
   "app/app/lib/single-flight.ts",
+  "app/api/payment/_lib/robokassa.ts",
   "app/components/payment-create-result.ts",
   "app/components/payment-intent-client.ts",
   "app/app/lib/payment-return.ts",
