@@ -28,11 +28,15 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
   let previousKey;
   let sent;
   let document;
+  let gatewayFailure;
+  let serverLogs;
 
   beforeEach(() => {
     previousKey = process.env.TIMEWEB_AI_GATEWAY_KEY;
     process.env.TIMEWEB_AI_GATEWAY_KEY = "synthetic-key";
     sent = [];
+    gatewayFailure = null;
+    serverLogs = [];
     const profile = {
       select: () => profile,
       eq: () => profile,
@@ -48,9 +52,10 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
     }));
     mock.method(globalThis, "fetch", async (_url, init) => {
       sent.push(JSON.parse(init.body));
-      return Response.json({ choices: [{ message: { content: JSON.stringify(document) }, finish_reason: "stop" }] });
+      if (gatewayFailure) return Response.json({ error: gatewayFailure }, { status: 502 });
+      return Response.json({ choices: [{ message: { content: JSON.stringify(document) }, finish_reason: "private-finish@example.invalid" }] });
     });
-    mock.method(console, "log", () => {});
+    mock.method(console, "log", (...parts) => serverLogs.push(parts));
   });
 
   afterEach(() => {
@@ -70,6 +75,7 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
     const metrics = JSON.parse(content.slice(content.indexOf("{"), content.lastIndexOf("}") + 1));
     const output = await response.json();
     assert.equal(output.source, "timeweb_gateway");
+    assert.doesNotMatch(JSON.stringify(serverLogs), /private-finish|synthetic-user/);
     return { metrics, output };
   }
 
@@ -120,5 +126,29 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
     assert.equal(product.sku, privateSku);
     assert.equal(product.profit, -250);
     assert.equal(product.margin, -2.5);
+  });
+  it("omits untrusted gateway diagnostics and account IDs from logs and error responses", async () => {
+    gatewayFailure = {
+      type: "private-type@example.invalid",
+      code: "private-code@example.invalid",
+      message: "private-message@example.invalid",
+    };
+
+    for (const [slug, route, expectedSource] of [
+      ["analyze", analyze, "fallback"],
+      ["profit-advice", advice, "timeweb_gateway_error"],
+    ]) {
+      const response = await route.POST(new Request(`https://mprof-isolated.test/api/ai/${slug}`, {
+        method: "POST", body: JSON.stringify(input),
+      }));
+      assert.equal(response.status, 200);
+      const output = await response.json();
+      assert.equal(output.source, expectedSource);
+      assert.doesNotMatch(JSON.stringify(output), /private-(type|code|message)|synthetic-user/);
+    }
+
+    assert.equal(sent.length, 2);
+    assert.doesNotMatch(JSON.stringify(serverLogs), /private-(type|code|message)|synthetic-user/);
+    assert.match(JSON.stringify(serverLogs), /"status":502/);
   });
 });

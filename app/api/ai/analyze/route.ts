@@ -122,8 +122,6 @@ export type AiDebugInfo = {
   keyLength?: number;
   // Заполняется при ошибке Gateway (upstream.ok === false)
   gatewayStatus?: number | null;
-  gatewayErrorType?: string | null;
-  gatewayErrorCode?: string | null;
   gatewayErrorMessage?: string | null;
 };
 
@@ -1276,7 +1274,6 @@ export async function POST(req: NextRequest) {
     return auth.response;
   }
   // Безопасная диагностика: userId (UUID, не PII отчёта) — чтобы соотнести запрос.
-  aiLog("user id", { userId: auth.userId });
 
   // ── 2. Авторизация: только active unlimited ───────────────────────────────
   // Клиенту НЕ верим: проверяем plan и premium_until в Supabase.
@@ -1332,7 +1329,6 @@ export async function POST(req: NextRequest) {
     keyLength,
   };
   devLog("env check", {
-    endpoint: GATEWAY_URL,
     hasKey: debugInfo.hasGatewayKey,
     model: debugInfo.gatewayModel,
     hasModelEnv: debugInfo.hasGatewayModel,
@@ -1416,8 +1412,6 @@ export async function POST(req: NextRequest) {
     rawText = await upstream.text();
   } catch (e) {
     const isTimeout = e instanceof Error && e.name === "AbortError";
-    const msg = e instanceof Error ? e.message : "сеть недоступна";
-    devError("Gateway недоступен", msg);
     aiLog("gateway unreachable", { timeout: isTimeout });
     aiLog("final source", {
       source: "fallback",
@@ -1447,7 +1441,6 @@ export async function POST(req: NextRequest) {
   // в fallback была видна в server logs Timeweb при ЛЮБОМ исходе:
   //   401/403 → ключ · 404 → endpoint/model · 429/402 → баланс/лимиты Timeweb.
   devLog("ответ Gateway", {
-    endpoint: GATEWAY_URL,
     model: MODEL,
     status: upstream.status,
     ok: upstream.ok,
@@ -1455,37 +1448,8 @@ export async function POST(req: NextRequest) {
   });
 
   if (!upstream.ok) {
-    // Безопасно парсим тело ошибки Gateway — извлекаем status/type/code/message,
-    // ключ НЕ логируем и НЕ возвращаем.
-    let gwType: string | null = null;
-    let gwCode: string | null = null;
-    let gwMsg: string | null = null;
-    try {
-      const errBody = JSON.parse(rawText) as {
-        error?: { type?: string; code?: string; message?: string };
-      };
-      gwType = errBody?.error?.type?.slice(0, 80) ?? null;
-      gwCode = errBody?.error?.code?.slice(0, 80) ?? null;
-      gwMsg = errBody?.error?.message?.slice(0, 280) ?? null;
-    } catch { /* не валидный JSON — оставляем null */ }
-    devError("gateway error " + upstream.status, {
-      type: gwType, code: gwCode, message: gwMsg,
-    });
-    // Production-safe: сообщение об ошибке Gateway (без ключей/токенов) — чтобы по
-    // логам Timeweb понять причину: 401/403 ключ · 404 endpoint/model · 402/429 баланс.
-    aiLog("gateway error", {
-      status: upstream.status,
-      type: gwType,
-      code: gwCode,
-      message: gwMsg,
-    });
-    const errDebug: AiDebugInfo = {
-      ...debugInfo,
-      gatewayStatus: upstream.status,
-      gatewayErrorType: gwType,
-      gatewayErrorCode: gwCode,
-      gatewayErrorMessage: gwMsg,
-    };
+    aiLog("gateway error", { status: upstream.status });
+    const errDebug: AiDebugInfo = { ...debugInfo, gatewayStatus: upstream.status };
     aiLog("final source", {
       source: "fallback",
       reason: "gateway_http_" + upstream.status,
@@ -1496,29 +1460,26 @@ export async function POST(req: NextRequest) {
   // Достаём текст ответа и служебные поля из OpenAI-совместимого конверта.
   let content = "";
   let finishReason: string | null = null;
-  let usage: unknown = null;
   try {
     const envelope = JSON.parse(rawText) as {
       choices?: { message?: { content?: string }; finish_reason?: string }[];
-      usage?: unknown;
     };
     content = (envelope?.choices?.[0]?.message?.content ?? "").trim();
     finishReason = envelope?.choices?.[0]?.finish_reason ?? null;
-    usage = envelope?.usage ?? null;
   } catch {
     content = "";
   }
   devLog("response received", {
     status: upstream.status,
     contentLength: content.length,
-    finishReason,
+    lengthLimitReached: finishReason === "length",
   });
-  // Production-safe: длина контента и finish_reason. finishReason="length" +
+  // Production-safe: длина контента и признак достижения лимита. finishReason="length" +
   // contentLength=0 ⇒ reasoning-модель исчерпала лимит токенов (поднять
   // TIMEWEB_AI_MAX_TOKENS). Сам текст ответа НЕ пишем.
   aiLog("gateway content", {
     contentLength: content.length,
-    finishReason: finishReason ?? "null",
+    lengthLimitReached: finishReason === "length",
   });
 
   // 1) Строгий JSON (в т.ч. в markdown-обёртке) → структурированная аналитика.
@@ -1552,7 +1513,7 @@ export async function POST(req: NextRequest) {
       risks: aiDoc.risks.length,
       plan: aiDoc.sevenDayPlan.length,
       actions: aiDoc.finalActions.length,
-      finishReason,
+      lengthLimitReached: finishReason === "length",
     });
     const base = buildFallback(data);
     aiLog("final source", { source: "timeweb_gateway", reason: "aiDoc" });
@@ -1576,7 +1537,7 @@ export async function POST(req: NextRequest) {
   if (analysis) {
     devLog("parse success: analysis", {
       pages: analysis.pages.length,
-      finishReason,
+      lengthLimitReached: finishReason === "length",
     });
     const base = buildFallback(data);
     // Собираем aiDoc из старой схемы — иначе фронт (рендерит реальный AI только
@@ -1676,10 +1637,8 @@ export async function POST(req: NextRequest) {
   devError("невалидный ответ модели", {
     model: MODEL,
     maxTokens: MAX_TOKENS,
-    finishReason,
+    lengthLimitReached: finishReason === "length",
     contentLength: content.length,
-    usage,
-    rawSnippet: rawText.slice(0, 500),
     hint:
       finishReason === "length"
         ? "Увеличьте TIMEWEB_AI_MAX_TOKENS — лимит токенов исчерпан на reasoning."
@@ -1689,7 +1648,7 @@ export async function POST(req: NextRequest) {
   aiLog("final source", {
     source: "fallback",
     reason: "invalid_json",
-    finishReason: finishReason ?? "null",
+    lengthLimitReached: finishReason === "length",
   });
   return NextResponse.json({ ok: true, ...buildFallback(data, "invalid_json", debugInfo) });
 }

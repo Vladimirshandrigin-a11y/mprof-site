@@ -40,7 +40,7 @@ const MAX_TOKENS = (() => {
 const GATEWAY_TIMEOUT_MS = 45_000;
 
 // ---------- production-safe лог (без секретов) ----------
-// Пишем только статусы/флаги/имя модели/длины/причины/userId. НИКОГДА —
+// Пишем только статусы, флаги, имя модели, длины и причины. НИКОГДА —
 // ключ/токен, тело отчёта, текст ответа модели, PII.
 function aiLog(
   event: string,
@@ -464,22 +464,7 @@ async function attemptGateway(
   });
 
   if (!upstream.ok) {
-    let errType: string | null = null;
-    let errCode: string | null = null;
-    try {
-      const errBody = JSON.parse(rawText) as {
-        error?: { type?: string; code?: string };
-      };
-      errType = errBody?.error?.type ?? null;
-      errCode = errBody?.error?.code ?? null;
-    } catch {
-      /* тело не-JSON — оставляем null */
-    }
-    aiLog("gateway error", {
-      status: upstream.status,
-      type: errType,
-      code: errCode,
-    });
+    aiLog("gateway error", { status: upstream.status });
     const s = upstream.status;
     if (s === 429)
       return { ok: false, errorCode: "gateway_rate_limited", reason: "gateway_http_429" };
@@ -490,17 +475,17 @@ async function attemptGateway(
 
   // Разбор конверта ответа Gateway.
   let content = "";
-  let finishReason: string | null = null;
+  let lengthLimitReached = false;
   try {
     const envelope = JSON.parse(rawText) as {
       choices?: { message?: { content?: string }; finish_reason?: string }[];
     };
     content = envelope?.choices?.[0]?.message?.content ?? "";
-    finishReason = envelope?.choices?.[0]?.finish_reason ?? null;
+    lengthLimitReached = envelope?.choices?.[0]?.finish_reason === "length";
   } catch {
     return { ok: false, errorCode: "gateway_invalid_json", reason: "envelope_parse_failed" };
   }
-  aiLog("gateway content", { contentLength: content.length, finishReason });
+  aiLog("gateway content", { contentLength: content.length, lengthLimitReached });
   if (!content.trim())
     return { ok: false, errorCode: "gateway_empty_response", reason: "empty_content" };
 
@@ -539,7 +524,6 @@ export async function POST(req: NextRequest) {
     aiLog("final source", { source: "none", reason: "unauthorized_401" });
     return auth.response;
   }
-  aiLog("user id", { userId: auth.userId });
 
   // 2) Активный тариф 449₽ unlimited (нет → 403). Gateway не дёргаем.
   const isUnlimited = await checkUnlimitedPlan(auth);
