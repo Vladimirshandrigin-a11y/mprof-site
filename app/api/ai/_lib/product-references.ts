@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+
 type ProductRow = {
   name?: string;
   sku?: string;
@@ -9,17 +11,20 @@ export function aiMarketplace(value: unknown): "ozon" | "wb" | "unknown" {
   return value === "ozon" || value === "wb" ? value : "unknown";
 }
 
-export function aiReportMonth(value: unknown): string {
-  if (typeof value !== "string") return "";
-  return /^(\d{4}-(?:0[1-9]|1[0-2]))(?:-(?:0[1-9]|[12]\d|3[01]))?$/.exec(value.trim())?.[1] ?? "";
-}
-
 export function aiProductReferences(rows: ProductRow[]) {
-  const products = new Map(rows.map((row, index) => [`MPROF_REF_${index + 1}`, row]));
-  const externalRows = Array.from(products, ([ref, { profit, margin }]) => ({ ref, profit, margin }));
+  const nonce = randomBytes(6).toString("base64url");
+  const products = new Map(rows.map((row, index) => [`P${nonce}_${index + 1}`, row]));
+  const externalRows = Array.from(products, ([ref, { profit, margin }]) => ({
+    ref,
+    status: profit !== undefined && profit < 0
+      ? "loss"
+      : margin !== undefined && margin >= 0 && margin < 10
+        ? "low_margin"
+        : profit === undefined && margin === undefined ? "unknown" : "other",
+  }));
 
   function restoreText(value: string): string {
-    return value.replace(/\bMPROF_REF_[1-9]\d*\b/g, (ref) => {
+    return value.replace(/\bP[A-Za-z0-9_-]{8}_[1-9]\d*\b/g, (ref) => {
       const product = products.get(ref);
       return product?.name || product?.sku || "товар";
     });

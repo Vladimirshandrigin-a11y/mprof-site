@@ -1,4 +1,4 @@
-import { aiMarketplace, aiProductReferences, aiReportMonth } from "../_lib/product-references";
+import { aiMarketplace, aiProductReferences } from "../_lib/product-references";
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
 import { claimAiRequest, finishAiRequest } from "../_lib/request-guard";
@@ -94,7 +94,6 @@ type AnalyzeInput = {
   marketplace?: string;
   /** Схема доставки, определённая фронтом. Любое иное значение → "unknown". */
   fulfillmentMode?: string;
-  period?: string;
   productsWithoutCost?: number;
   products?: unknown[];
 };
@@ -114,7 +113,6 @@ type SanitizedData = {
   other: number;
   marketplace: string;
   fulfillmentMode: FulfillmentMode;
-  period: string;
   productsWithoutCost: number;
   products: ProductRow[];
 };
@@ -216,7 +214,6 @@ function sanitize(input: AnalyzeInput): SanitizedData {
     other: Math.round(num(input.other_expenses)),
     marketplace: aiMarketplace(input.marketplace),
     fulfillmentMode: coerceFulfillment(input.fulfillmentMode),
-    period: aiReportMonth(input.period),
     productsWithoutCost: Math.round(num(input.productsWithoutCost)),
     products,
   };
@@ -226,13 +223,11 @@ function sanitize(input: AnalyzeInput): SanitizedData {
 
 function buildPrompt(d: SanitizedData) {
   const productRefs = aiProductReferences(d.products);
-  const r = d.revenue;
-  const pct = (v: number) => (r > 0 ? Math.round((v / r) * 1000) / 10 : 0);
   const hasUpd = d.updServices !== 0 || d.updAgentFee !== 0;
 
   const system = [
     "Ты — помощник по прибыли для обычного продавца на Ozon и Wildberries.",
-    "Тебе дают реальные цифры магазина за период (в рублях) и, если есть, список товаров с прибылью и маржой.",
+    "Тебе дают финансовые итоги расчёта (в рублях) и, если есть, список товаров с категорией прибыльности.",
     "Разбери эти цифры и объясни простыми словами, на чём теряются деньги и что с этим делать.",
     "",
     "КАК ПИСАТЬ (это важнее всего) — по-человечески, как будто объясняешь знакомому, который только начал торговать:",
@@ -250,7 +245,8 @@ function buildPrompt(d: SanitizedData) {
     "- Опирайся ТОЛЬКО на присланные числа. Ничего не выдумывай.",
     "- Найди, что именно съедает прибыль: назови конкретную статью расходов, её долю от выручки и почему это плохо — простыми словами.",
     "- Скажи, что проверить в первую очередь и что реально добавит чистой прибыли.",
-    "- Если есть данные по товарам — укажи, какие товары требуют внимания и что конкретно с ними сделать.",
+    "- По status: loss — товар убыточный, low_margin — неотрицательная маржа ниже 10%, other — нет выделенного признака, unknown — недостаточно данных. Дай советы без выдуманных сумм и процентов по товарам.",
+    "- Долю статьи расходов вычисляй как сумму статьи, делённую на выручку, только если выручка положительная.",
     "- Для каждого совета по возможности укажи ожидаемый эффект в рублях или процентах (прикинь по присланным цифрам).",
     "- Пиши тезисно: это маленькие карточки в интерфейсе, а не длинный отчёт. Короткие фразы, не абзацы.",
     "",
@@ -285,31 +281,27 @@ function buildPrompt(d: SanitizedData) {
   const metrics = {
     площадка: d.marketplace,
     схемаДоставки: d.fulfillmentMode,
-    период: d.period || "не указан",
     выручка: d.revenue,
     чистаяПрибыль: d.profit,
     маржаПроцент: d.margin,
     расходы: {
-      себестоимость: { сумма: d.cost, процентОтВыручки: pct(d.cost) },
-      комиссииМаркетплейса: { сумма: d.commission, процентОтВыручки: pct(d.commission) },
-      логистика: { сумма: d.logistics, процентОтВыручки: pct(d.logistics) },
+      себестоимость: { сумма: d.cost },
+      комиссииМаркетплейса: { сумма: d.commission },
+      логистика: { сумма: d.logistics },
       ...(hasUpd ? {
-        расходыOzonПоУПД: { сумма: d.updServices, процентОтВыручки: pct(d.updServices) },
-        агентскоеВознаграждениеПоУПД: { сумма: d.updAgentFee, процентОтВыручки: pct(d.updAgentFee) },
+        расходыOzonПоУПД: { сумма: d.updServices },
+        агентскоеВознаграждениеПоУПД: { сумма: d.updAgentFee },
       } : {}),
-      реклама: { сумма: d.ads, процентОтВыручки: pct(d.ads) },
-      хранение: { сумма: d.storage, процентОтВыручки: pct(d.storage) },
-      налог: { сумма: d.tax, процентОтВыручки: pct(d.tax) },
-      прочее: { сумма: d.other, процентОтВыручки: pct(d.other) },
+      реклама: { сумма: d.ads },
+      хранение: { сумма: d.storage },
+      налог: { сумма: d.tax },
+      прочее: { сумма: d.other },
     },
     товаровБезСебестоимости: d.productsWithoutCost,
     товары: productRefs.externalRows,
   };
 
-  const user = [
-    "Данные магазина за период (рубли). Проанализируй и верни JSON по схеме из инструкции:",
-    JSON.stringify(metrics),
-  ].join("\n");
+  const user = JSON.stringify(metrics);
 
   return { system, user, productRefs };
 }

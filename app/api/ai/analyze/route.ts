@@ -1,4 +1,4 @@
-import { aiMarketplace, aiProductReferences, aiReportMonth } from "../_lib/product-references";
+import { aiMarketplace, aiProductReferences } from "../_lib/product-references";
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
 import { claimAiRequest, finishAiRequest } from "../_lib/request-guard";
@@ -69,9 +69,8 @@ type AnalyzeInput = {
   marketplace?: string;
   mode?: string;
   products?: unknown[];
-  // последние расчёты (агрегаты по каждому) + период отчёта, если доступны
+  // Недавние расчёты в порядке от нового к старому.
   recentCalcs?: unknown[];
-  period?: string;
 };
 
 // ---------- выходной тип (новый формат) ----------
@@ -115,11 +114,6 @@ export type AiDebugInfo = {
   hasGatewayModel: boolean;
   gatewayModel: string;
   runtime: "server";
-  // Безопасная диагностика ФОРМАТА ключа — сам ключ НЕ раскрываем,
-  // только boolean-проверки и длину.
-  keyContainsEquals?: boolean;
-  keyContainsWhitespace?: boolean;
-  keyLength?: number;
   // Заполняется при ошибке Gateway (upstream.ok === false)
   gatewayStatus?: number | null;
   gatewayErrorMessage?: string | null;
@@ -266,25 +260,17 @@ function sanitizeInput(p: AnalyzeInput) {
       });
     }
   }
-  // последние расчёты: только агрегаты по каждому (числа + тип площадки)
-  const recentCalcs: {
-    revenue: number;
-    profit: number;
-    margin: number;
-    marketplace: string;
-  }[] = [];
-  if (Array.isArray(p.recentCalcs)) {
-    for (const item of p.recentCalcs.slice(0, 12)) {
-      if (!item || typeof item !== "object") continue;
-      const o = item as Record<string, unknown>;
-      recentCalcs.push({
-        revenue: num(o.revenue),
-        profit: num(o.profit),
-        margin: num(o.margin),
-        marketplace: aiMarketplace(o.marketplace),
-      });
-    }
-  }
+  const recentCalcs = (Array.isArray(p.recentCalcs) ? p.recentCalcs.slice(0, 2) : [])
+    .map((item) => {
+      if (!item || typeof item !== "object") return null;
+      const row = item as Record<string, unknown>;
+      return {
+        revenue: isFinNum(row.revenue) ? row.revenue : null,
+        profit: isFinNum(row.profit) ? row.profit : null,
+        margin: isFinNum(row.margin) ? row.margin : null,
+        marketplace: aiMarketplace(row.marketplace),
+      };
+    });
   return {
     revenue: num(p.revenue),
     profit: num(p.profit),
@@ -309,7 +295,6 @@ function sanitizeInput(p: AnalyzeInput) {
       typeof p.mode === "string" && p.mode.trim()
         ? p.mode.trim().slice(0, 16)
         : "manual",
-    period: aiReportMonth(p.period),
     products,
     recentCalcs,
   };
@@ -1135,6 +1120,12 @@ function looseAiDoc(
 
 // ---------- строим промпт ----------
 
+function compareDirection(current: number | null, previous: number | null) {
+  if (current === null || previous === null) return undefined;
+  if (current > previous) return "выше";
+  return current < previous ? "ниже" : "без изменений";
+}
+
 function buildPrompt(d: SanitizedData) {
   const productRefs = aiProductReferences(d.products);
   // Точная схема ответа = контракт aiDoc (готовые данные 7 страниц).
@@ -1168,8 +1159,6 @@ function buildPrompt(d: SanitizedData) {
         sku: "точный ref из списка товаров",
         name: "тот же ref из списка товаров",
         problem: "проблема товара",
-        profit: 0,
-        margin: 0,
         action: "что сделать с этим товаром",
       },
     ],
@@ -1205,6 +1194,8 @@ function buildPrompt(d: SanitizedData) {
     "— Каждый вывод и риск привязывай к конкретной цифре (сумма в ₽ и/или доля % от выручки) из переданных данных.",
     "— moneyBreakdown: основные статьи расходов с суммой, долей % от выручки и коротким комментарием.",
     "— skuAudit: скопируй один и тот же ref товара без изменений в sku и name. Используй только товары из списка. Если товаров нет, верни пустой массив skuAudit.",
+    "— По status: loss — товар убыточный, low_margin — неотрицательная маржа ниже 10%, other — нет выделенного признака, unknown — недостаточно данных. Назови приоритеты, не придумывай суммы и проценты по товарам.",
+    "— Если передано сравнение расчётов, опиши только направления изменения. Порядок от нового к старому. Длительность и даты расчётов модель не знает, темпы за одинаковые периоды не предполагай.",
     "— sevenDayPlan: ровно 7 пунктов (день 1..7). finalActions: ровно 3 приоритетных действия.",
     "— Никакого markdown, никаких пояснений вне JSON. Верни ровно один JSON-объект по схеме ниже.",
     "",
@@ -1225,36 +1216,27 @@ function buildPrompt(d: SanitizedData) {
     налог: d.tax,
     прочие_расходы: d.other_expenses,
   };
-  if (d.period) userData.период_отчёта = d.period;
-  if (d.loyaltyPayouts > 0) userData.выплаты_партнёрам = d.loyaltyPayouts;
   if (d.updServicesTotal > 0) userData.услуги_озон_упд = d.updServicesTotal;
   if (d.updCommissionTotal > 0)
     userData.агентское_вознаграждение_упд = d.updCommissionTotal;
   if (d.packaging > 0) userData.упаковка = d.packaging;
   if (d.delivery > 0) userData.доставка_до_склада = d.delivery;
-  if (d.salary > 0) userData.зарплата = d.salary;
   if (d.productsWithoutCost > 0)
     userData.товаров_без_себестоимости = d.productsWithoutCost;
   if (productRefs.externalRows.length > 0) userData.товары_топ15 = productRefs.externalRows;
-  if (d.recentCalcs.length > 0) userData.последние_расчёты = d.recentCalcs;
+  const [current, previous] = d.recentCalcs;
+  if (current && previous && current.marketplace !== "unknown" && current.marketplace === previous.marketplace) {
+    const comparison = {
+      выручка: compareDirection(current.revenue, previous.revenue),
+      прибыль: compareDirection(current.profit, previous.profit),
+      маржа: compareDirection(current.margin, previous.margin),
+    };
+    if (Object.values(comparison).some((direction) => direction !== undefined)) {
+      userData.сравнение_расчётов = comparison;
+    }
+  }
 
-  // Явно выделяем сигналы по товарам из уже переданного списка (не новые данные):
-  // убыточные (profit<0) и низкомаржинальные (0≤margin<10).
-  const lossMaking = productRefs.externalRows.filter(
-    (p) => typeof p.profit === "number" && p.profit < 0
-  );
-  const lowMargin = productRefs.externalRows.filter(
-    (p) => typeof p.margin === "number" && p.margin >= 0 && p.margin < 10
-  );
-  if (lossMaking.length > 0) userData.убыточные_товары = lossMaking;
-  if (lowMargin.length > 0) userData.низкомаржинальные_товары = lowMargin;
-
-  const user =
-    "Данные расчёта (суммы в ₽, маржа в %):\n" +
-    JSON.stringify(userData, null, 2) +
-    "\n\nСделай разбор и верни строго JSON по схеме " +
-    "(diagnosis, moneyBreakdown, profitLeaks, skuAudit, risks, sevenDayPlan, finalActions).";
-
+  const user = JSON.stringify(userData);
   return { system, user, productRefs };
 }
 
@@ -1313,30 +1295,12 @@ export async function POST(req: NextRequest) {
   const rawApiKey = process.env.TIMEWEB_AI_GATEWAY_KEY;
   const apiKey = rawApiKey?.trim();
 
-  // Безопасная диагностика ФОРМАТА (никаких символов ключа наружу).
-  // sk-проверки НЕТ: ключи Timeweb Gateway не обязаны начинаться с "sk-".
-  const keyContainsEquals = !!apiKey && apiKey.includes("=");
-  const keyContainsWhitespace = !!apiKey && /\s/.test(apiKey);
-  const keyLength = apiKey ? apiKey.length : 0;
-
   const debugInfo: AiDebugInfo = {
     hasGatewayKey: !!apiKey,
     hasGatewayModel: !!process.env.TIMEWEB_AI_MODEL,
     gatewayModel: MODEL,
     runtime: "server",
-    keyContainsEquals,
-    keyContainsWhitespace,
-    keyLength,
   };
-  devLog("env check", {
-    hasKey: debugInfo.hasGatewayKey,
-    model: debugInfo.gatewayModel,
-    hasModelEnv: debugInfo.hasGatewayModel,
-    maxTokens: MAX_TOKENS,
-    keyContainsEquals,
-    keyContainsWhitespace,
-    keyLength,
-  });
 
   if (!apiKey) {
     devWarn("TIMEWEB_AI_GATEWAY_KEY не задан — fallback (missing_api_key)");
@@ -1345,12 +1309,8 @@ export async function POST(req: NextRequest) {
   }
 
   // ── 4b. Явно битый формат ключа — НЕ дёргаем Gateway впустую ─────────────
-  if (keyContainsEquals) {
-    devWarn("неверный формат ключа — fallback (invalid_key_format)", {
-      keyContainsEquals,
-      keyContainsWhitespace,
-      keyLength,
-    });
+  if (/[=\s]/.test(apiKey)) {
+    devWarn("неверный формат ключа — fallback (invalid_key_format)");
     aiLog("final source", { source: "fallback", reason: "invalid_key_format" });
     return NextResponse.json({
       ok: true,
@@ -1364,11 +1324,6 @@ export async function POST(req: NextRequest) {
 
   // ── 5. Вызываем Timeweb AI Gateway (OpenAI-совместимый /chat/completions) ──
   const { system, user, productRefs } = buildPrompt(data);
-  devLog("endpoint called → Gateway", {
-    products: data.products.length,
-    recentCalcs: data.recentCalcs.length,
-    hasPeriod: !!data.period,
-  });
   // Безопасная диагностика конфигурации Gateway (без значения ключа/URL):
   // видно, заданы ли env, какая модель и есть ли ключ — частые причины fallback.
   aiLog("gateway config", {
@@ -1504,6 +1459,8 @@ export async function POST(req: NextRequest) {
         ...productRefs.restoreTextFields(row),
         name: product.name || product.sku || "Товар без названия",
         sku: product.sku || "",
+        profit: product.profit ?? 0,
+        margin: product.margin ?? 0,
       }];
     });
     devLog("parse success: aiDoc", {
