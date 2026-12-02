@@ -219,13 +219,13 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
     });
   }
 
-  it("RPC отказала (платёж не той подписки) → 200 ok:false, срок не меняется", async () => {
+  it("RPC отказала (платёж не той подписки) → 422, срок не меняется", async () => {
     const u = await db.user();
     const s = await db.sub(u, "unlimited", { paymentId: "pay-already-bound-elsewhere" });
     paid({ id: s.id, paymentId: "pay-other" }, "unlimited"); // metadata указывает на эту подписку
     const snap = await db.snapshot();
     const out = await webhook(CURRENT, "pay-other");
-    assert.equal(out.status, 200);
+    assert.equal(out.status, 422);
     assert.deepEqual(out.body, { ok: false, reason: "payment_mismatch" });
     assert.equal(await db.snapshot(), snap);
   });
@@ -236,9 +236,9 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
     ["ЮKassa недоступна", { networkError: true }, 502, { ok: false, error: "verification_failed" }],
     ["ЮKassa: pending", { status: "pending", paid: false }, 200, { ok: true, ignored: true, status: "pending" }],
     ["ЮKassa: succeeded, но paid=false", { paid: false }, 200, { ok: true, ignored: true, status: "succeeded" }],
-    ["ЮKassa: сумма 448", { amount: { value: "448.00", currency: "RUB" } }, 200, { ok: false, reason: "amount_mismatch" }],
-    ["ЮKassa: валюта USD", { amount: { value: "449.00", currency: "USD" } }, 200, { ok: false, reason: "amount_mismatch" }],
-    ["ЮKassa: тариф single", { metadata: "single" }, 200, { ok: false, reason: "plan_mismatch" }],
+    ["ЮKassa: сумма 448", { amount: { value: "448.00", currency: "RUB" } }, 422, { ok: false, reason: "amount_mismatch" }],
+    ["ЮKassa: валюта USD", { amount: { value: "449.00", currency: "USD" } }, 422, { ok: false, reason: "amount_mismatch" }],
+    ["ЮKassa: тариф single", { metadata: "single" }, 422, { ok: false, reason: "plan_mismatch" }],
   ];
   for (const [title, over, status, body] of verificationFailures) {
     it(`отказ проверки платежа не вызывает выдачу: ${title}`, async () => {
@@ -285,7 +285,7 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
       const u = await db.user(); const s = await db.sub(u, "single");
       paid(s, "single", { amount: { value, currency: "RUB" } });
       const out = await webhook(CURRENT, s.paymentId);
-      assert.deepEqual(out, { status: 200, body: { ok: false, reason: "amount_mismatch" } });
+      assert.deepEqual(out, { status: 422, body: { ok: false, reason: "amount_mismatch" } });
       assert.equal((await db.subRow(s.id)).status, "pending");
       assert.equal(net.rpcCalls().length, 0);
     });
@@ -304,7 +304,7 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
     const u = await db.user(); const s = await db.sub(u, "single");
     paid({ id: s.id, paymentId: "another-provider-payment" }, "single");
     const out = await webhook(CURRENT, "another-provider-payment");
-    assert.deepEqual(out, { status: 200, body: { ok: false, reason: "payment_mismatch" } });
+    assert.deepEqual(out, { status: 422, body: { ok: false, reason: "payment_mismatch" } });
     assert.equal((await db.subRow(s.id)).status, "pending");
     assert.equal(net.rpcCalls().length, 0);
   });
@@ -347,7 +347,7 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
     const u = await db.user(); const s = await db.sub(u, "single");
     paid({ id: s.id, paymentId: "other-cancel" }, "single", { status: "canceled", paid: false });
     const out = await webhook(CURRENT, "other-cancel");
-    assert.deepEqual(out, { status: 200, body: { ok: false, reason: "payment_mismatch" } });
+    assert.deepEqual(out, { status: 422, body: { ok: false, reason: "payment_mismatch" } });
     assert.equal((await db.subRow(s.id)).status, "pending");
   });
 
