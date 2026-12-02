@@ -284,3 +284,27 @@ test("invoice ledger and service-only RPCs reject anon and authenticated", async
     ]) await assert.rejects(client.query(sql), { code: "42501" });
   }
 });
+
+test("cutover holds provider callbacks without acknowledgment and replay grants once", async () => {
+  const user = await db.user();
+  const prior = await paid(user, "unlimited");
+  const order = await checkout(user, randomUUID(), "unlimited");
+  state.operations.set(String(order.invId), { total: 449, key: "qa-cutover-renewal" });
+  const calls = state.providerQueries;
+  process.env.MPROF_PAYMENT_CUTOVER_HOLD = "true";
+  try {
+    assert.equal((await checkout(user, randomUUID())).response.status, 503);
+    assert.equal((await refund({ action: "request" })).status, 503);
+    assert.equal((await result(order.invId, 449)).status, 503);
+    assert.equal(state.providerQueries, calls);
+    assert.equal((await db.subRow(order.body.subscriptionId)).status, "pending");
+  } finally {
+    delete process.env.MPROF_PAYMENT_CUTOVER_HOLD;
+  }
+  const replays = await Promise.all(Array.from({ length: 5 }, () => result(order.invId, 449)));
+  assert.deepEqual(await Promise.all(replays.map((response) => response.text())),
+    Array(5).fill(`OK${order.invId}`));
+  assert.equal((await db.subRow(prior.body.subscriptionId)).status, "active");
+  assert.equal((await db.subRow(order.body.subscriptionId)).status, "active");
+  assert.equal((await db.activations(user)).length, 2);
+});

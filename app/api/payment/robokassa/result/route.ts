@@ -1,3 +1,4 @@
+import { paymentCutoverResponse } from "../../_lib/cutover";
 import { createRobokassaAdapter } from "../../_lib/robokassa";
 import { robokassaConfig, robokassaResultStore } from "../../_lib/robokassa-store";
 import { getSupabaseAdmin } from "../../_lib/supabase-admin";
@@ -30,6 +31,9 @@ async function readForm(request: Request): Promise<URLSearchParams | null> {
 }
 
 export async function POST(request: Request) {
+  const cutover = paymentCutoverResponse();
+  if (cutover) return cutover;
+
   const config = robokassaConfig();
   const db = getSupabaseAdmin();
   if (!config || !db) return answer(503, "not_configured");

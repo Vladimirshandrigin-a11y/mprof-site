@@ -1,3 +1,4 @@
+import { paymentCutoverResponse } from "../../_lib/cutover";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { PAYMENT_INTENT_ID } from "../../_lib/payment-intent";
@@ -25,6 +26,9 @@ async function applyVerifiedRefund(db: SupabaseClient, id: string, requestId: st
 }
 
 export async function POST(request: Request) {
+  const cutover = paymentCutoverResponse();
+  if (cutover) return cutover;
+
   if (!authenticated(request)) return send(401, { ok: false, code: "unauthorized" });
 
   const config = robokassaConfig();

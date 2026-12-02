@@ -1,3 +1,4 @@
+import { paymentCutoverResponse } from "../_lib/cutover";
 import { NextRequest, NextResponse } from "next/server";
 import { PLAN_PRICING, isYooKassaConfigured, createYooKassaPayment,
   getYooKassaPayment, type PaymentPlan } from "../_lib/yookassa";
@@ -14,6 +15,9 @@ const response = (status: number, body: Record<string, unknown>) =>
   NextResponse.json(body, { status, headers: NO_STORE });
 
 export async function POST(req: NextRequest) {
+  const cutover = paymentCutoverResponse();
+  if (cutover) return cutover;
+
   let body: { plan?: unknown; intentId?: unknown };
   try { body = await req.json(); } catch { return response(400, { ok: false, code: "bad_request" }); }
   if (!body || (body.plan !== "single" && body.plan !== "unlimited"))

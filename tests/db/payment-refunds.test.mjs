@@ -40,7 +40,8 @@ async function notify(event, id) {
     method: "POST",
     body: JSON.stringify({ type: "notification", event, object: { id, payment_id: "untrusted" } }),
   }));
-  return { status: res.status, body: await res.json() };
+  const body = res.headers.get("content-type")?.startsWith("application/json") ? await res.json() : await res.text();
+  return { status: res.status, body };
 }
 
 async function order(userId, plan = "single", options) {
@@ -260,4 +261,38 @@ it("новые журналы сохраняют каскадное удален
   for (const table of ["payment_intents", "single_payment_activations", "payment_refunds"]) {
     assert.equal((await db.main.query(`select 1 from public.${table} where subscription_id=$1`, [sub.id])).rowCount, 0);
   }
+});
+
+it("holds an already verified payment and refund across cutover, then replays once", async () => {
+  const user = await db.user();
+  const previous = await order(user);
+  await issue(previous);
+  const next = await order(user, "unlimited");
+  const partial = confirmedRefund(previous, "19.00");
+  process.env.MPROF_PAYMENT_CUTOVER_HOLD = "true";
+  try {
+    assert.equal((await issue(next)).status, 503);
+    assert.equal((await notify("refund.succeeded", partial)).status, 503);
+    assert.equal((await db.subRow(previous.id)).status, "active");
+    assert.equal((await db.subRow(next.id)).status, "pending");
+  } finally {
+    delete process.env.MPROF_PAYMENT_CUTOVER_HOLD;
+  }
+  const results = await Promise.all(Array.from({ length: 5 }, () => issue(next)));
+  assert.ok(results.every((result) => result.status === 200));
+  assert.equal(results.filter((result) => result.body.granted).length, 1);
+  await Promise.all(Array.from({ length: 5 }, () => checkRefund(partial, "review_partial")));
+  assert.equal((await db.subRow(previous.id)).status, "active");
+  assert.equal((await db.subRow(next.id)).status, "active");
+});
+
+it("does not acknowledge an authoritative terminal event without a local order", async () => {
+  const id = `qa-unmatched-${randomUUID()}`;
+  payments.set(id, {
+    id, status: "succeeded", paid: true,
+    amount: { value: "149.00", currency: "RUB" }, metadata: {},
+  });
+  assert.deepEqual(await notify("payment.succeeded", id), {
+    status: 503, body: { ok: false, error: "reconciliation_required" },
+  });
 });
