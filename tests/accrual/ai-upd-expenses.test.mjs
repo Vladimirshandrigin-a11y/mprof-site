@@ -334,8 +334,8 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     assert.equal(expenses.логистика.сумма, 0);
     assert.equal(expenses.расходыOzonПоУПД.сумма, 15000);
     assert.equal(expenses.агентскоеВознаграждениеПоУПД.сумма, 9000);
-    assert.equal(expenses.расходыOzonПоУПД.процентОтВыручки, 15);
-    assert.equal(expenses.агентскоеВознаграждениеПоУПД.процентОтВыручки, 9);
+    assert.deepEqual(expenses.расходыOzonПоУПД, { сумма: 15000 });
+    assert.deepEqual(expenses.агентскоеВознаграждениеПоУПД, { сумма: 9000 });
     assert.equal(Object.values(expenses).reduce((sum, item) => sum + item.сумма, 0), 24000, "без двойного учёта старых колонок");
     assert.equal(metrics.выручка, 100000);
     assert.equal(metrics.чистаяПрибыль, 30000);
