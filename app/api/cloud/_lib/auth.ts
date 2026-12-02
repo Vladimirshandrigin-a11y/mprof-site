@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { getSupabaseServerTransport } from "../../_lib/supabase-server-transport";
 
 // ============================================================================
 // Общий хелпер аутентификации для cloud-proxy routes (/api/cloud/*).
@@ -18,10 +19,11 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 /** service-role клиент или null, если env не настроен (route отдаёт 503). */
 export function getSupabaseAdmin(): SupabaseClient | null {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const transport = getSupabaseServerTransport();
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !serviceKey) return null;
-  return createClient(url, serviceKey, {
+  if (!transport || !serviceKey) return null;
+  return createClient(transport.url, serviceKey, {
+    global: { fetch: transport.fetch },
     auth: { persistSession: false, autoRefreshToken: false },
   });
 }
@@ -36,11 +38,11 @@ export function getSupabaseAdmin(): SupabaseClient | null {
  * Возвращает null, если env не настроен (route отдаёт 503).
  */
 export function getUserScopedClient(token: string): SupabaseClient | null {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const transport = getSupabaseServerTransport();
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
-  if (!url || !anonKey) return null;
-  return createClient(url, anonKey, {
-    global: { headers: { Authorization: `Bearer ${token}` } },
+  if (!transport || !anonKey) return null;
+  return createClient(transport.url, anonKey, {
+    global: { fetch: transport.fetch, headers: { Authorization: `Bearer ${token}` } },
     auth: { persistSession: false, autoRefreshToken: false },
   });
 }

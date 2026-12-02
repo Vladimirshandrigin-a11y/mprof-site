@@ -65,6 +65,8 @@ export function paymentCreateOutcome(status: number, body: unknown): PaymentCrea
   }
   if (status === 401) return { message: PAY_MSG.sessionExpired };
   if (status === 429) return { message: PAY_MSG.tooMany };
-  if (status === 503 && b?.code === "yookassa_not_configured") return { message: PAY_MSG.unavailable };
+  if (status === 503 && (b?.code === "yookassa_not_configured" || b?.code === "checkout_unavailable")) {
+    return { message: PAY_MSG.unavailable };
+  }
   return { message: PAY_MSG.failed };
 }

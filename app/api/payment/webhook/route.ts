@@ -1,3 +1,4 @@
+import { paymentCutoverResponse } from "../_lib/cutover";
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "../_lib/supabase-admin";
 import { isYooKassaConfigured, getYooKassaPayment, getYooKassaRefund } from "../_lib/yookassa";
@@ -29,7 +30,8 @@ export const dynamic = "force-dynamic";
 //
 // Коды ответов: не смогли проверить платёж (сеть/5xx/404 у ЮKassa) → 502, чтобы
 // ЮKassa повторила уведомление и реальная оплата не потерялась. Проверили, но
-// условия не сошлись (не succeeded / mismatch) → 200 { ok:false } без активации.
+// условия не сошлись (не succeeded / mismatch) → 200 без активации.
+// Подтверждённое событие без локального заказа требует сверки (503).
 // Сбой записи в БД (в т.ч. не применена миграция) → 500: ЮKassa повторит
 // уведомление, а повтор уже выданного платежа ничего не начислит.
 // ============================================================================
@@ -45,6 +47,9 @@ const NO_STORE = { "Cache-Control": "no-store" } as const;
 const PAYMENT_EVENTS = new Set(["payment.succeeded", "payment.canceled", "payment.waiting_for_capture"]);
 
 export async function POST(req: NextRequest) {
+  const cutover = paymentCutoverResponse();
+  if (cutover) return cutover;
+
   let rawBody: unknown;
   try {
     rawBody = await req.json();
@@ -111,5 +116,14 @@ export async function POST(req: NextRequest) {
   const outcome = refund
     ? await handleVerifiedRefund(admin, refund, verify.payment)
     : await handleVerifiedPayment(admin, verify.payment);
+  // The target may be missing an order after a cutover. Acknowledge definitive
+  // mismatches as before, but keep unmatched terminal events retryable.
+  if (outcome.http === 200 && "reason" in outcome.body &&
+      outcome.body.reason === "subscription_not_found") {
+    return NextResponse.json(
+      { ok: false, error: "reconciliation_required" },
+      { status: 503, headers: NO_STORE }
+    );
+  }
   return NextResponse.json(outcome.body, { status: outcome.http, headers: NO_STORE });
 }
