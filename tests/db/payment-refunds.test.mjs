@@ -232,7 +232,9 @@ it("поддельные данные, чужая привязка и невер
   assert.equal((await notify("refund.succeeded", id)).status, 502);
   const mismatchId = confirmedRefund(sub);
   payments.get(sub.paymentId).metadata.subscription_id = randomUUID();
-  assert.equal((await notify("refund.succeeded", mismatchId)).body.reason, "refund_payment_mismatch");
+  assert.deepEqual(await notify("refund.succeeded", mismatchId), {
+    status: 422, body: { ok: false, reason: "refund_payment_mismatch" },
+  });
   assert.equal((await db.subRow(sub.id)).status, "active");
   assert.ok(net.state.log.every((request) => !request.path.includes("/v3/refunds") || request.method === "GET"));
   assert.equal(net.rpcCalls().filter((request) => request.path.endsWith("/apply_payment_refund")).length, 0);

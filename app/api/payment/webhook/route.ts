@@ -30,7 +30,7 @@ export const dynamic = "force-dynamic";
 //
 // Коды ответов: не смогли проверить платёж (сеть/5xx/404 у ЮKassa) → 502, чтобы
 // ЮKassa повторила уведомление и реальная оплата не потерялась. Проверили, но
-// условия не сошлись (не succeeded / mismatch) → 200 без активации.
+// событие неконечное → 200 без активации; несовпадение проверенных данных → 422.
 // Подтверждённое событие без локального заказа требует сверки (503).
 // Сбой записи в БД (в т.ч. не применена миграция) → 500: ЮKassa повторит
 // уведомление, а повтор уже выданного платежа ничего не начислит.
@@ -116,14 +116,18 @@ export async function POST(req: NextRequest) {
   const outcome = refund
     ? await handleVerifiedRefund(admin, refund, verify.payment)
     : await handleVerifiedPayment(admin, verify.payment);
-  // The target may be missing an order after a cutover. Acknowledge definitive
-  // mismatches as before, but keep unmatched terminal events retryable.
-  if (outcome.http === 200 && "reason" in outcome.body &&
-      outcome.body.reason === "subscription_not_found") {
-    return NextResponse.json(
-      { ok: false, error: "reconciliation_required" },
-      { status: 503, headers: NO_STORE }
-    );
+  // YooKassa treats any HTTP 200 as acknowledgment. Keep missing orders
+  // retryable, and reject mismatches without acknowledging them as processed.
+  if (outcome.http === 200) {
+    if (outcome.body.reason === "subscription_not_found") {
+      return NextResponse.json(
+        { ok: false, error: "reconciliation_required" },
+        { status: 503, headers: NO_STORE }
+      );
+    }
+    if (!outcome.body.ok) {
+      return NextResponse.json(outcome.body, { status: 422, headers: NO_STORE });
+    }
   }
   return NextResponse.json(outcome.body, { status: outcome.http, headers: NO_STORE });
 }
