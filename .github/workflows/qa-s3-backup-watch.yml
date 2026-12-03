@@ -1,0 +1,30 @@
+name: QA S3 backup watch
+
+on:
+  schedule:
+    - cron: '37 */2 * * *'
+    - cron: '47 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: qa-s3-backup-watch
+
+jobs:
+  watch:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: qa-backup-monitor
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/qa_backup_watch.py backup
+        env:
+          QA_S3_BUCKET: ${{ vars.QA_S3_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.QA_S3_LIST_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.QA_S3_LIST_SECRET_KEY }}
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_MAX_ATTEMPTS: '1'
