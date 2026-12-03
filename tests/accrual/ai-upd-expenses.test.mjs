@@ -44,6 +44,7 @@ function loadExpenseCategories() {
 }
 const aggregate = loadExpenseCategories();
 const route = req("./api/ai/profit-advice/route.js");
+const analyze = req("./api/ai/analyze/route.js");
 
 const legacy = (extra = {}) => ({ kind: "net-profit-3file", ...extra });
 const record = (extra = {}) => ({
@@ -181,6 +182,9 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
   let calls;
   let profileReads;
   let authenticated;
+  let guardCalls;
+  let guardReply;
+  let gatewayResponse;
 
   beforeEach(() => {
     originalKey = process.env.TIMEWEB_AI_GATEWAY_KEY;
@@ -189,8 +193,15 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     calls = [];
     profileReads = [];
     authenticated = true;
+    guardCalls = [];
+    guardReply = { data: 0, error: null };
+    gatewayResponse = () => Response.json({ choices: [{ message: { content: JSON.stringify(VALID_AI_DOC) }, finish_reason: "stop" }] });
 
     const admin = {
+      rpc(name, params) {
+        guardCalls.push({ name, params });
+        return { abortSignal: async () => name === "claim_ai_request" ? guardReply : { data: null, error: null } };
+      },
       from(table) {
         assert.equal(table, "profiles", "никаких обращений к расчётам, оплате или другим таблицам");
         return {
@@ -219,7 +230,7 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     mock.method(globalThis, "fetch", async (_url, init) => {
       // Никакая ветка не вызывает исходный fetch; ответ модели полностью локален.
       calls.push(JSON.parse(init.body));
-      return Response.json({ choices: [{ message: { content: JSON.stringify(VALID_AI_DOC) }, finish_reason: "stop" }] });
+      return gatewayResponse();
     });
   });
 
@@ -244,6 +255,10 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     assert.deepEqual(result.aiDoc, VALID_AI_DOC, "выходной контракт ответа не меняется");
     assert.equal(calls.length, 1, "ровно один локальный Gateway-вызов без retry");
     assert.equal(profileReads.length, 1);
+    assert.deepEqual(guardCalls.map(({ name }) => name), ["claim_ai_request", "finish_ai_request"]);
+    assert.equal(guardCalls[0].params.p_user_id, USER_ID);
+    assert.match(guardCalls[0].params.p_fingerprint, /^[a-f0-9]{64}$/);
+    assert.equal(guardCalls[1].params.p_token, guardCalls[0].params.p_token);
     const user = calls[0].messages.find((message) => message.role === "user").content;
     return JSON.parse(user.slice(user.indexOf("{")));
   }
@@ -254,6 +269,7 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     assert.equal(response.status, 401);
     assert.equal(calls.length, 0);
     assert.equal(profileReads.length, 0);
+    assert.equal(guardCalls.length, 0);
   });
 
   for (const [name, plan, expiration] of [
@@ -272,6 +288,41 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
       assert.equal((await response.json()).code, "no_active_plan");
       assert.equal(calls.length, 0);
       assert.equal(profileReads.length, 1);
+      assert.equal(guardCalls.length, 0);
+    });
+  }
+
+  for (const handler of [route.POST, analyze.POST]) {
+    it("занятый допуск возвращает 429 и Retry-After, сбой допуска — 503", async () => {
+      guardReply = { data: 31, error: null };
+      const response = await handler(request());
+      assert.equal(response.status, 429);
+      assert.equal(response.headers.get("Retry-After"), "31");
+      assert.equal((await response.json()).code, "ai_request_delayed");
+
+      guardReply = { data: null, error: { code: "PGRST202" } };
+      const denied = await handler(request());
+      assert.equal(denied.status, 503);
+      assert.equal((await denied.json()).code, "ai_request_guard_unavailable");
+      assert.deepEqual(guardCalls.map(({ name }) => name), ["claim_ai_request", "claim_ai_request"]);
+      assert.equal(calls.length, 0);
+    });
+  }
+
+  for (const [scenario, reply] of [
+    ["сетевой сбой", () => { throw new TypeError("lost response"); }],
+    ["HTTP 503", () => new Response("unavailable", { status: 503 })],
+    ["невалидное тело", () => new Response("invalid json")],
+    ["сбой чтения тела", () => new Response(new ReadableStream({ start: (stream) => stream.error(new Error("truncated")) }))],
+  ]) {
+    it(`${scenario}: один вызов Gateway и сохранение защищённого интервала`, async () => {
+      gatewayResponse = reply;
+      const response = await route.POST(request());
+      assert.deepEqual(guardCalls.map(({ name }) => name), ["claim_ai_request"]);
+      assert.equal(calls.length, 1);
+      const body = await response.json();
+      assert.equal(body.source, "timeweb_gateway_error");
+      assert.equal(body.retryable, false);
     });
   }
 
@@ -283,8 +334,8 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     assert.equal(expenses.логистика.сумма, 0);
     assert.equal(expenses.расходыOzonПоУПД.сумма, 15000);
     assert.equal(expenses.агентскоеВознаграждениеПоУПД.сумма, 9000);
-    assert.equal(expenses.расходыOzonПоУПД.процентОтВыручки, 15);
-    assert.equal(expenses.агентскоеВознаграждениеПоУПД.процентОтВыручки, 9);
+    assert.deepEqual(expenses.расходыOzonПоУПД, { сумма: 15000 });
+    assert.deepEqual(expenses.агентскоеВознаграждениеПоУПД, { сумма: 9000 });
     assert.equal(Object.values(expenses).reduce((sum, item) => sum + item.сумма, 0), 24000, "без двойного учёта старых колонок");
     assert.equal(metrics.выручка, 100000);
     assert.equal(metrics.чистаяПрибыль, 30000);

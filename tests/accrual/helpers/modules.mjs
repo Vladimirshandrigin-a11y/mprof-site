@@ -88,3 +88,4 @@ export async function quietly(fn) {
 export const seo = req("./seo.js");
 export const seoRobots = req("./robots.js");
 export const seoSitemap = req("./sitemap.js");
+export const robokassa = req("./api/payment/_lib/robokassa.js");
