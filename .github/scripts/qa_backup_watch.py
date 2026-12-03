@@ -51,7 +51,10 @@ def check_backup(now):
              "--cli-connect-timeout", "6", "--cli-read-timeout", "8"],
             capture_output=True, check=True, timeout=30,
         )
-        return backup_status(json.loads(response.stdout).get("Contents", []), now)
+        status = backup_status(json.loads(response.stdout).get("Contents", []), now)
+        if status == "BACKUP_FRESH" and os.environ.get("QA_S3_SIMULATE_MISSED_BACKUP") == "true":
+            return "QA_SIMULATED_BACKUP_STALE"
+        return status
     except subprocess.CalledProcessError as error:
         if any(code in error.stderr for code in (b"AccessDenied", b"InvalidAccessKeyId", b"SignatureDoesNotMatch")):
             return "S3_ACCESS_FAILED"

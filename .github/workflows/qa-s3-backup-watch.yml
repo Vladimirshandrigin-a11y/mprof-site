@@ -5,6 +5,11 @@ on:
     - cron: '37 */2 * * *'
     - cron: '47 2 * * *'
   workflow_dispatch:
+    inputs:
+      simulate_missed_backup:
+        description: Simulate an overdue QA backup after a successful S3 list
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,7 +23,7 @@ jobs:
     timeout-minutes: 2
     environment: qa-backup-monitor
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - run: python3 .github/scripts/qa_backup_watch.py backup
@@ -28,3 +33,4 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.QA_S3_LIST_SECRET_KEY }}
           AWS_EC2_METADATA_DISABLED: 'true'
           AWS_MAX_ATTEMPTS: '1'
+          QA_S3_SIMULATE_MISSED_BACKUP: ${{ github.event_name == 'workflow_dispatch' && inputs.simulate_missed_backup }}
