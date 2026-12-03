@@ -252,6 +252,9 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
       revenue: 90000, profit: 15000, margin: 16.7, logistics: 7500,
       cost: 42000, fulfillmentMode: "fbs",
     }))).json();
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].response_format, { type: "json_object" });
+    assert.match(calls[0].messages.find(message => message.role === "system").content, /объектом JSON/);
     assert.equal(data.source, "timeweb_gateway");
     assert.equal(data.aiDoc.profitLeaks.length, 1);
     assert.equal(data.aiDoc.profitLeaks[0].title, "Логистика");
