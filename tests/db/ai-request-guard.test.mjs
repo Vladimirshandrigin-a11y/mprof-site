@@ -142,7 +142,7 @@ it("оба POST между независимыми соединениями о�
     assert.equal(options.redirect, "error");
     providerEntered.resolve();
     await releaseProvider.promise;
-    const document = { verdict: "Тест", summary: "Тест", actionPlan: [{ action: "Сверить", expectedEffect: "Контроль" }] };
+    const document = { expensePriorities: [], productPriorities: [] };
     return Response.json({ choices: [{ message: { content: JSON.stringify(document) } }] });
   });
 

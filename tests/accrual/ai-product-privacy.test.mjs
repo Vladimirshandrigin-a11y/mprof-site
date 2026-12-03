@@ -101,13 +101,8 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
 
   it("profit-advice sends numeric rows and restores only known references", async () => {
     document = ({ товары: [{ ref }] }) => ({
-      verdict: "Расчёт убыточен",
-      summary: `Проверьте ${ref}`,
-      skuInsights: [
-        { name: ref, issue: "Отрицательная маржа", action: "Сверить расходы" },
-        { name: unknownRef, issue: "Посторонняя строка" },
-      ],
-      actionPlan: [{ action: "Сверить расходы" }],
+      expensePriorities: [], productPriorities: [ref, unknownRef],
+      summary: `Проверьте ${ref} и сэкономьте 17%`,
     });
     const { metrics, output } = await request(advice, "profit-advice", input);
     assert.equal(metrics.площадка, "unknown");
@@ -115,9 +110,9 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
     assert.equal(metrics.схемаДоставки, "unknown");
     assert.equal(metrics.чистаяПрибыль, -250);
     assert.deepEqual(metrics.товары, [{ ref: metrics.товары[0].ref, status: "loss" }]);
-    assert.equal(output.aiDoc.summary, `Проверьте ${privateName}`);
+    assert.doesNotMatch(JSON.stringify(output.aiDoc), /17%|сэкономьте/);
     assert.deepEqual(output.aiDoc.skuInsights, [
-      { name: privateName, issue: "Отрицательная маржа", action: "Сверить расходы" },
+      { name: privateName, issue: "Товар убыточный по текущему расчёту.", action: "Сверьте его цену, себестоимость, комиссии и логистику по заказам." },
     ]);
   });
 
@@ -185,7 +180,7 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
     const firstStarted = new Promise((resolve) => { started = resolve; });
     document = async ({ товары: [{ ref }] }) => {
       if (sent.length === 1) { started(); await pending; }
-      return { verdict: "Проверить расходы", skuInsights: [{ name: ref, issue: "Низкая маржа" }], actionPlan: [{ action: "Сверить расходы" }] };
+      return { expensePriorities: [], productPriorities: [ref] };
     };
     const post = (route, user, name) => route.POST(new Request("https://mprof-isolated.test", {
       method: "POST", headers: { "x-qa-user": user },

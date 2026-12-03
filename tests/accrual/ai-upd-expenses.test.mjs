@@ -168,13 +168,8 @@ describe("AI expenses: реальные категории и неизменно
 
 const FAKE_KEY = "test-only-ai-gateway-key";
 const USER_ID = "ai-expense-test-user";
-const VALID_AI_DOC = {
-  verdict: "Прибыль положительная.",
-  summary: "Проверьте расходы по документам.",
-  profitLeaks: [{ title: "Расходы Ozon", why: "Сверьте суммы.", action: "Проверьте УПД.", expectedEffect: "Точная сверка." }],
-  skuInsights: [],
-  actionPlan: [{ action: "Сверить документы Ozon.", expectedEffect: "Найти расхождения." }],
-};
+const VALID_GATEWAY_SELECTION = { expensePriorities: [], productPriorities: [] };
+
 
 describe("AI expenses: настоящий POST profit-advice с изолированными auth/profile/Gateway", { concurrency: false }, () => {
   let originalKey;
@@ -195,7 +190,7 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     authenticated = true;
     guardCalls = [];
     guardReply = { data: 0, error: null };
-    gatewayResponse = () => Response.json({ choices: [{ message: { content: JSON.stringify(VALID_AI_DOC) }, finish_reason: "stop" }] });
+    gatewayResponse = () => Response.json({ choices: [{ message: { content: JSON.stringify(VALID_GATEWAY_SELECTION) }, finish_reason: "stop" }] });
 
     const admin = {
       rpc(name, params) {
@@ -246,13 +241,57 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     body: JSON.stringify(body),
   });
 
+  it("renders exact current numbers and ignores fabricated forecasts in every model field", async () => {
+    gatewayResponse = () => Response.json({ choices: [{ message: { content: JSON.stringify({
+      expensePriorities: ["экономия 10%", "логистика", "логистика", "фиктивный расход", "налог"],
+      productPriorities: ["несуществующий товар 12345"],
+      verdict: "Гарантированная прибыль 99999 ₽",
+      actionPlan: [{ action: "Увеличьте прибыль на 40%" }],
+    }) } }] });
+    const data = await (await route.POST(request({
+      revenue: 90000, profit: 15000, margin: 16.7, logistics: 7500,
+      cost: 42000, fulfillmentMode: "fbs",
+    }))).json();
+    assert.equal(data.source, "timeweb_gateway");
+    assert.equal(data.aiDoc.profitLeaks.length, 1);
+    assert.equal(data.aiDoc.profitLeaks[0].title, "Логистика");
+    assert.match(data.aiDoc.profitLeaks[0].why, /7\s500 ₽.*8,33%/);
+    assert.match(data.aiDoc.profitLeaks[0].action, /упаковки/);
+    assert.match(data.aiDoc.summary, /90\s000 ₽.*15\s000 ₽/);
+    assert.doesNotMatch(JSON.stringify(data.aiDoc), /99999|40%|10%|12345|фиктивный/);
+    assert.doesNotMatch(calls[0].messages[0].content, /снизить себестоимость на/);
+  });
+
+  it("uses only present expenses for its fallback order and avoids shares when revenue is zero", async () => {
+    gatewayResponse = () => Response.json({ choices: [{ message: { content: JSON.stringify({
+      expensePriorities: ["хранение"], productPriorities: [],
+    }) } }] });
+    const result = await (await route.POST(request({
+      revenue: 0, profit: -4500, margin: 0, ads: 1500, cost: 3000,
+    }))).json();
+    assert.equal(result.aiDoc.verdict, "За этот период получен убыток.");
+    assert.deepEqual(result.aiDoc.profitLeaks.map(x => x.title), ["Себестоимость", "Реклама"]);
+    assert.ok(result.aiDoc.profitLeaks.every(x => !x.why.includes("%")));
+  });
+
+  it("rejects a freeform response containing invented numbers without forwarding its text", async () => {
+    gatewayResponse = () => Response.json({ choices: [{ message: { content: JSON.stringify({
+      verdict: "Прибыль вырастет на 400%", actionPlan: [{ action: "Обещание" }],
+    }) } }] });
+    const result = await (await route.POST(request({revenue: 90000}))).json();
+    assert.equal(result.source, "timeweb_gateway_error");
+    assert.equal(result.errorCode, "gateway_invalid_json");
+    assert.equal(result.retryable, false);
+    assert.doesNotMatch(JSON.stringify(result), /400%|Обещание/);
+  });
+
   async function metricsFor(body) {
     const response = await route.POST(request(body));
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
     const result = await response.json();
     assert.equal(result.source, "timeweb_gateway");
-    assert.deepEqual(result.aiDoc, VALID_AI_DOC, "выходной контракт ответа не меняется");
+    assert.deepEqual(Object.keys(result.aiDoc).sort(), ["actionPlan", "profitLeaks", "skuInsights", "summary", "verdict"]);
     assert.equal(calls.length, 1, "ровно один локальный Gateway-вызов без retry");
     assert.equal(profileReads.length, 1);
     assert.deepEqual(guardCalls.map(({ name }) => name), ["claim_ai_request", "finish_ai_request"]);
