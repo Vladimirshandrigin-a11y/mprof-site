@@ -226,56 +226,12 @@ function buildPrompt(d: SanitizedData) {
   const hasUpd = d.updServices !== 0 || d.updAgentFee !== 0;
 
   const system = [
-    "Ты — помощник по прибыли для обычного продавца на Ozon и Wildberries.",
-    "Тебе дают финансовые итоги расчёта (в рублях) и, если есть, список товаров с категорией прибыльности.",
-    "Разбери эти цифры и объясни простыми словами, на чём теряются деньги и что с этим делать.",
-    "",
-    "КАК ПИСАТЬ (это важнее всего) — по-человечески, как будто объясняешь знакомому, который только начал торговать:",
-    "- Простые короткие фразы на русском. Без сложных и иностранных терминов.",
-    "- ЗАПРЕЩЕНО писать слова: «COGS», «unit-экономика», «юнит-экономика», «фулфилмент», «буфер», а также «оптимизация» без конкретного действия и размытые фразы вроде «повысить эффективность» или «проработать процессы».",
-    "- Если без какого-то термина совсем никак — тут же объясни его обычными словами в той же фразе.",
-    "- Не давай абстрактных советов. Всегда говори конкретно, ЧТО проверить или сделать. Примеры нужного стиля:",
-    "    • «себестоимость слишком высокая — проверь закупочную цену у поставщика»",
-    "    • «комиссия маркетплейса забирает много прибыли»",
-    "    • «логистика дорогая — проверь упаковку, габариты и схему доставки»",
-    "    • «сначала проверь товары с самой низкой маржой»",
-    "    • «если снизить себестоимость на 3–5%, прибыль вырастет примерно на …»",
-    "",
-    "ЧТО РАЗОБРАТЬ:",
-    "- Опирайся ТОЛЬКО на присланные числа. Ничего не выдумывай.",
-    "- Найди, что именно съедает прибыль: назови конкретную статью расходов, её долю от выручки и почему это плохо — простыми словами.",
-    "- Скажи, что проверить в первую очередь и что реально добавит чистой прибыли.",
-    "- По status: loss — товар убыточный, low_margin — неотрицательная маржа ниже 10%, other — нет выделенного признака, unknown — недостаточно данных. Дай советы без выдуманных сумм и процентов по товарам.",
-    "- Долю статьи расходов вычисляй как сумму статьи, делённую на выручку, только если выручка положительная.",
-    "- Для каждого совета по возможности укажи ожидаемый эффект в рублях или процентах (прикинь по присланным цифрам).",
-    "- Пиши тезисно: это маленькие карточки в интерфейсе, а не длинный отчёт. Короткие фразы, не абзацы.",
-    "",
-    "СХЕМА ДОСТАВКИ (FBO / FBS / realFBS) — пользователь ВРУЧНУЮ выбрал её, значение в поле «схемаДоставки». Учитывай его и НЕ выдумывай схему:",
-    "- fbo: товар лежит и отгружается со склада маркетплейса. Советы по логистике — про хранение на складе маркетплейса, стоимость поставки на склад и тарифы склада.",
-    "- fbs: товар лежит на складе продавца, а доставку по стране выполняет маркетплейс. Советы — про упаковку, габариты, сборку и обработку заказов и доставку до склада/сортировки маркетплейса.",
-    "- realfbs (realFBS): товар лежит у продавца И доставку покупателю выполняет сам продавец (свои курьеры/службы, без логистики маркетплейса). Советы — про собственную доставку, стоимость курьеров/служб, сроки и зоны доставки, упаковку и обработку заказов.",
-    "- mixed: используются несколько схем сразу. Прямо напиши, что схема смешанная, и что советы по логистике надо проверять отдельно по каждой схеме.",
-    "- unknown: схема не выбрана. НЕ предполагай схему. Если речь заходит о доставке — напиши «схема доставки не указана» и дай нейтральные советы без привязки к конкретной схеме.",
-    "- Схема доставки — это пользовательский контекст. НЕ меняй расчётные показатели (выручку, прибыль, маржу и т.п.) — они уже посчитаны.",
-    ...(hasUpd ? [
-      "- Расходы Ozon по УПД и агентское вознаграждение по УПД — отдельные статьи исторических расчётов, а не обычная комиссия и не логистика.",
-      "- Расходы Ozon по УПД могут включать разные услуги, в том числе логистику, но их состав неизвестен. Не выдумывай детализацию и не называй агентское вознаграждение логистикой.",
-      "- В данных для анализа УПД-суммы уже исключены из обычных комиссии и логистики. Не учитывай их повторно и не пересчитывай готовые прибыль и маржу.",
-    ] : []),
-    "",
-    "Верни СТРОГО валидный JSON по схеме (без markdown, без текста вне JSON):",
-    "{",
-    '  "verdict": "1–3 предложения простыми словами: главный вывод о прибыли",',
-    '  "summary": "1–2 предложения: короткое резюме с ключевыми цифрами",',
-    '  "profitLeaks": [ { "title": "на что уходят деньги (простыми словами)", "why": "почему это съедает прибыль, с цифрами", "action": "что конкретно сделать", "expectedEffect": "что это даст" } ],',
-    '  "skuInsights": [ { "name": "точный ref из списка товаров", "issue": "в чём проблема простыми словами", "action": "что сделать" } ],',
-    '  "actionPlan": [ { "action": "конкретный шаг простыми словами", "expectedEffect": "что это даст" } ]',
-    "}",
-    "",
-    "Ограничения по количеству: profitLeaks — 2–5 пунктов; actionPlan — 3–7 пунктов (план на ближайшие 7 дней, по приоритету);",
-    "Для каждого товара в skuInsights скопируй его ref в name без изменений. Если данных по товарам нет, верни []. Пояснения пиши на русском, простым языком.",
-    "Ограничения по длине (строго — это компактные карточки в UI): verdict — 1–2 коротких предложения (≤220 символов);",
-    "summary — 1 предложение (≤160); title — ≤70; why/issue — ≤200; action — ≤160; expectedEffect — короткая фраза (≤90).",
+    "Помоги продавцу расставить приоритеты проверки расходов и товаров.",
+    "Опирайся на переданный расчёт. Выбери до пяти текущих положительных статей расходов и до двенадцати товаров, которые нужно проверить первыми.",
+    "Учитывай величину расходов и статус товара. Убыточные товары приоритетны. Для unknown не делай вывод о прибыльности.",
+    "Возвращай только ключи из объекта расходы и временные метки ref из списка товары.",
+    "Не добавляй текст, суммы, проценты, сценарии экономии, прогнозы или обещания. Пользователь не задал допущений для сценарного расчёта.",
+    'Ответ должен быть одним объектом JSON: {"expensePriorities":["ключ статьи"],"productPriorities":["ref товара"]}. Если применимых статей или товаров нет, верни пустой массив.',
   ].join("\n");
 
   const metrics = {
@@ -303,69 +259,95 @@ function buildPrompt(d: SanitizedData) {
 
   const user = JSON.stringify(metrics);
 
-  return { system, user, productRefs };
+  return { system, user, productRefs, expenses: metrics.расходы };
 }
 
 // ---------- валидация ответа модели ----------
 
-function coerceAiDoc(raw: unknown): AiDoc | null {
-  if (!raw || typeof raw !== "object") return null;
-  const o = raw as Record<string, unknown>;
+const expenseGuidance = {
+  себестоимость: ["Себестоимость", "Сверьте закупочные цены в каталоге со счетами поставщиков по товарам с наибольшими продажами."],
+  комиссииМаркетплейса: ["Комиссии маркетплейса", "Сравните удержания по заказам с тарифами товарных категорий."],
+  логистика: ["Логистика", "Сверьте начисления за доставку и возвраты по заказам."],
+  расходыOzonПоУПД: ["Расходы Ozon по УПД", "Сверьте статью с УПД. Используйте расшифровку услуг, если она доступна."],
+  агентскоеВознаграждениеПоУПД: ["Агентское вознаграждение по УПД", "Сверьте начисление с агентским отчётом и отдельной строкой УПД."],
+  реклама: ["Реклама", "Сопоставьте расходы кампаний с продажами и маржой тех же товаров."],
+  хранение: ["Хранение", "Проверьте начисления за хранение и список залежавшихся товаров."],
+  налог: ["Налог", "Сверьте налоговую базу и учтённые начисления с расчётными документами."],
+  прочее: ["Прочие расходы", "Разнесите прочие расходы по операциям и проверьте повторы."],
+} as const;
 
-  const verdict = str(o.verdict, 280);
-  const summary = str(o.summary, 200);
+const logisticsGuidance: Partial<Record<FulfillmentMode, string>> = {
+  fbo: "Сверьте поставки, складские начисления и доставку по заказам.",
+  fbs: "Проверьте габариты упаковки и начисления за передачу заказов в сортировку.",
+  realfbs: "Сверьте стоимость собственной доставки и расходы на возвраты.",
+  mixed: "Сверьте расходы отдельно по каждой схеме доставки.",
+};
 
-  const profitLeaks: ProfitLeak[] = Array.isArray(o.profitLeaks)
-    ? o.profitLeaks
-        .map((x): ProfitLeak | null => {
-          if (!x || typeof x !== "object") return null;
-          const e = x as Record<string, unknown>;
-          const title = str(e.title, 90);
-          if (!title) return null;
-          return {
-            title,
-            why: str(e.why, 240),
-            action: str(e.action, 200),
-            expectedEffect: str(e.expectedEffect, 120),
-          };
-        })
-        .filter((x): x is ProfitLeak => x !== null)
-        .slice(0, 6)
-    : [];
+const productGuidance = {
+  loss: ["Товар убыточный по текущему расчёту.", "Сверьте его цену, себестоимость, комиссии и логистику по заказам."],
+  low_margin: ["У товара низкая маржа по текущему расчёту.", "Проверьте цену, себестоимость и расходы по заказам."],
+  unknown: ["Прибыльность товара не определена.", "Добавьте недостающую себестоимость и сверенные расходы по товару."],
+  other: ["Отдельный признак убыточности или низкой маржи не установлен.", "Сверьте товарные расходы и цену перед изменением условий продаж."],
+} as const;
 
-  const skuInsights: SkuInsight[] = Array.isArray(o.skuInsights)
-    ? o.skuInsights
-        .map((x): SkuInsight | null => {
-          if (!x || typeof x !== "object") return null;
-          const e = x as Record<string, unknown>;
-          const name = str(e.name, 80);
-          if (!name) return null;
-          return {
-            name,
-            issue: str(e.issue, 220),
-            action: str(e.action, 200),
-          };
-        })
-        .filter((x): x is SkuInsight => x !== null)
-        .slice(0, 12)
-    : [];
+const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+const amountText = (value: number) => money.format(value) + " ₽";
 
-  const actionPlan: ActionItem[] = Array.isArray(o.actionPlan)
-    ? o.actionPlan
-        .map((x): ActionItem | null => {
-          if (!x || typeof x !== "object") return null;
-          const e = x as Record<string, unknown>;
-          const action = str(e.action, 220);
-          if (!action) return null;
-          return { action, expectedEffect: str(e.expectedEffect, 120) };
-        })
-        .filter((x): x is ActionItem => x !== null)
-        .slice(0, 7)
-    : [];
+function selectKnown<T>(priorities: unknown[], facts: Map<string, T>, limit: number): T[] {
+  const selected: T[] = [];
+  for (const id of new Set(priorities)) {
+    if (typeof id !== "string") continue;
+    const fact = facts.get(id);
+    if (fact !== undefined) selected.push(fact);
+    if (selected.length === limit) break;
+  }
+  return selected.length > 0 ? selected : [...facts.values()].slice(0, limit);
+}
 
-  // Осмысленный ответ = есть главный вывод И хотя бы одна утечка или шаг плана.
-  if (!verdict) return null;
-  if (profitLeaks.length === 0 && actionPlan.length === 0) return null;
+/** Model output is a selection of known facts. No model-authored prose is rendered. */
+function groundAdvice(raw: unknown, data: SanitizedData, prompt: ReturnType<typeof buildPrompt>): AiDoc | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const { expensePriorities, productPriorities } = raw as Record<string, unknown>;
+  if (!Array.isArray(expensePriorities) || !Array.isArray(productPriorities)) return null;
+
+  const expenses = new Map<string, ProfitLeak>();
+  const entries = Object.entries(prompt.expenses).sort((a, b) => b[1].сумма - a[1].сумма);
+  for (const [id, { сумма }] of entries) {
+    if (сумма <= 0) continue;
+    const [title, guidance] = expenseGuidance[id as keyof typeof expenseGuidance];
+    const share = data.revenue > 0 ? сумма / data.revenue * 100 : null;
+    const shareText = share !== null && Number.isFinite(share) ? ` (${money.format(share)}% выручки)` : "";
+    const action = id === "логистика" ? logisticsGuidance[data.fulfillmentMode] ?? guidance : guidance;
+    expenses.set(id, {
+      title,
+      why: `За текущий расчёт учтено ${amountText(сумма)}${shareText}.`,
+      action,
+      expectedEffect: "Уточнить состав и корректность начислений.",
+    });
+  }
+
+  const products = new Map<string, SkuInsight>();
+  // The default order puts confirmed losses first if the model supplies no valid refs.
+  const refs = [...prompt.productRefs.externalRows].sort((a, b) => Number(b.status === "loss") - Number(a.status === "loss"));
+  for (const { ref, status } of refs) {
+    const product = prompt.productRefs.get(ref);
+    if (!product) continue;
+    const [issue, action] = productGuidance[status as keyof typeof productGuidance];
+    products.set(ref, { name: product.name || product.sku || "Товар без названия", issue, action });
+  }
+
+  const profitLeaks = selectKnown(expensePriorities, expenses, 5);
+  const skuInsights = selectKnown(productPriorities, products, 12);
+  const actionPlan = profitLeaks.map(({ action, expectedEffect }) => ({ action, expectedEffect }));
+  if (actionPlan.length === 0) {
+    actionPlan.push({
+      action: "Сверьте выручку и состав расходов с отчётом маркетплейса за этот период.",
+      expectedEffect: "Проверить полноту исходных данных расчёта.",
+    });
+  }
+  const verdict = data.profit < 0 ? "За этот период получен убыток." :
+    data.profit > 0 ? "За этот период получена прибыль." : "За этот период чистый результат равен нулю.";
+  const summary = `Выручка ${amountText(data.revenue)}, чистый результат ${amountText(data.profit)}, маржа ${money.format(data.margin)}%.`;
 
   return { verdict, summary, profitLeaks, skuInsights, actionPlan };
 }
@@ -411,7 +393,8 @@ async function attemptGateway(
   key: string,
   data: SanitizedData
 ): Promise<AttemptResult> {
-  const { system, user, productRefs } = buildPrompt(data);
+  const prompt = buildPrompt(data);
+  const { system, user } = prompt;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), GATEWAY_TIMEOUT_MS);
 
@@ -488,21 +471,11 @@ async function attemptGateway(
     return { ok: false, errorCode: "gateway_invalid_json", reason: "invalid_json" };
   }
 
-  const aiDoc = coerceAiDoc(parsed);
+  const aiDoc = groundAdvice(parsed, data, prompt);
   if (!aiDoc)
     return { ok: false, errorCode: "gateway_invalid_json", reason: "invalid_content" };
 
-  const displayDoc = productRefs.restoreTextFields(aiDoc);
-  displayDoc.skuInsights = aiDoc.skuInsights.flatMap((insight) => {
-    const product = productRefs.get(insight.name);
-    if (!product) return [];
-    return [{
-      name: product.name || product.sku || "Товар без названия",
-      issue: productRefs.restoreText(insight.issue),
-      action: productRefs.restoreText(insight.action),
-    }];
-  });
-  return { ok: true, aiDoc: displayDoc };
+  return { ok: true, aiDoc };
 }
 
 // ---------- handler ----------
