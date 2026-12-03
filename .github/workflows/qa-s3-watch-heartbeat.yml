@@ -1,0 +1,22 @@
+name: QA S3 watch heartbeat
+
+on:
+  schedule:
+    - cron: '53 1-23/2 * * *'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main' && vars.QA_S3_MONITOR_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/qa_backup_watch.py heartbeat
+        env:
+          GH_TOKEN: ${{ github.token }}
