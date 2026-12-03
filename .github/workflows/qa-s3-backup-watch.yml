@@ -18,7 +18,7 @@ concurrency: qa-s3-backup-watch
 
 jobs:
   watch:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && vars.QA_S3_MONITOR_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     environment: qa-backup-monitor
