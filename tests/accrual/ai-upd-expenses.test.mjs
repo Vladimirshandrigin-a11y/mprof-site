@@ -167,13 +167,8 @@ describe("AI expenses: реальные категории и неизменно
 
 const FAKE_KEY = "test-only-ai-gateway-key";
 const USER_ID = "ai-expense-test-user";
-const VALID_AI_DOC = {
-  verdict: "Прибыль положительная.",
-  summary: "Проверьте расходы по документам.",
-  profitLeaks: [{ title: "Расходы Ozon", why: "Сверьте суммы.", action: "Проверьте УПД.", expectedEffect: "Точная сверка." }],
-  skuInsights: [],
-  actionPlan: [{ action: "Сверить документы Ozon.", expectedEffect: "Найти расхождения." }],
-};
+const VALID_GATEWAY_SELECTION = { expensePriorities: [], productPriorities: [] };
+
 
 describe("AI expenses: настоящий POST profit-advice с изолированными auth/profile/Gateway", { concurrency: false }, () => {
   let originalKey;
@@ -181,6 +176,7 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
   let calls;
   let profileReads;
   let authenticated;
+  let gatewayResponse;
 
   beforeEach(() => {
     originalKey = process.env.TIMEWEB_AI_GATEWAY_KEY;
@@ -189,6 +185,7 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     calls = [];
     profileReads = [];
     authenticated = true;
+    gatewayResponse = () => Response.json({ choices: [{ message: { content: JSON.stringify(VALID_GATEWAY_SELECTION) }, finish_reason: "stop" }] });
 
     const admin = {
       from(table) {
@@ -219,7 +216,7 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     mock.method(globalThis, "fetch", async (_url, init) => {
       // Никакая ветка не вызывает исходный fetch; ответ модели полностью локален.
       calls.push(JSON.parse(init.body));
-      return Response.json({ choices: [{ message: { content: JSON.stringify(VALID_AI_DOC) }, finish_reason: "stop" }] });
+      return gatewayResponse();
     });
   });
 
@@ -235,13 +232,60 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     body: JSON.stringify(body),
   });
 
+  it("renders exact current numbers and ignores fabricated forecasts in every model field", async () => {
+    gatewayResponse = () => Response.json({ choices: [{ message: { content: JSON.stringify({
+      expensePriorities: ["экономия 10%", "логистика", "логистика", "фиктивный расход", "налог"],
+      productPriorities: ["несуществующий товар 12345"],
+      verdict: "Гарантированная прибыль 99999 ₽",
+      actionPlan: [{ action: "Увеличьте прибыль на 40%" }],
+    }) } }] });
+    const data = await (await route.POST(request({
+      revenue: 90000, profit: 15000, margin: 16.7, logistics: 7500,
+      cost: 42000, fulfillmentMode: "fbs",
+    }))).json();
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].response_format, { type: "json_object" });
+    assert.match(calls[0].messages.find(message => message.role === "system").content, /объектом JSON/);
+    assert.equal(data.source, "timeweb_gateway");
+    assert.equal(data.aiDoc.profitLeaks.length, 1);
+    assert.equal(data.aiDoc.profitLeaks[0].title, "Логистика");
+    assert.match(data.aiDoc.profitLeaks[0].why, /7\s500 ₽.*8,33%/);
+    assert.match(data.aiDoc.profitLeaks[0].action, /упаковки/);
+    assert.match(data.aiDoc.summary, /90\s000 ₽.*15\s000 ₽/);
+    assert.doesNotMatch(JSON.stringify(data.aiDoc), /99999|40%|10%|12345|фиктивный/);
+    assert.doesNotMatch(calls[0].messages[0].content, /снизить себестоимость на/);
+  });
+
+  it("uses only present expenses for its fallback order and avoids shares when revenue is zero", async () => {
+    gatewayResponse = () => Response.json({ choices: [{ message: { content: JSON.stringify({
+      expensePriorities: ["хранение"], productPriorities: [],
+    }) } }] });
+    const result = await (await route.POST(request({
+      revenue: 0, profit: -4500, margin: 0, ads: 1500, cost: 3000,
+    }))).json();
+    assert.equal(result.aiDoc.verdict, "За этот период получен убыток.");
+    assert.deepEqual(result.aiDoc.profitLeaks.map(x => x.title), ["Себестоимость", "Реклама"]);
+    assert.ok(result.aiDoc.profitLeaks.every(x => !x.why.includes("%")));
+  });
+
+  it("rejects a freeform response containing invented numbers without forwarding its text", async () => {
+    gatewayResponse = () => Response.json({ choices: [{ message: { content: JSON.stringify({
+      verdict: "Прибыль вырастет на 400%", actionPlan: [{ action: "Обещание" }],
+    }) } }] });
+    const result = await (await route.POST(request({revenue: 90000}))).json();
+    assert.equal(result.source, "timeweb_gateway_error");
+    assert.equal(result.errorCode, "gateway_invalid_json");
+    assert.equal(result.retryable, false);
+    assert.doesNotMatch(JSON.stringify(result), /400%|Обещание/);
+  });
+
   async function metricsFor(body) {
     const response = await route.POST(request(body));
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("cache-control"), "no-store");
     const result = await response.json();
     assert.equal(result.source, "timeweb_gateway");
-    assert.deepEqual(result.aiDoc, VALID_AI_DOC, "выходной контракт ответа не меняется");
+    assert.deepEqual(Object.keys(result.aiDoc).sort(), ["actionPlan", "profitLeaks", "skuInsights", "summary", "verdict"]);
     assert.equal(calls.length, 1, "ровно один локальный Gateway-вызов без retry");
     assert.equal(profileReads.length, 1);
     const user = calls[0].messages.find((message) => message.role === "user").content;
@@ -275,77 +319,61 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     });
   }
 
-  it("активный безлимит: агентское вознаграждение УПД не уходит как логистика", async () => {
-    const payload = payloadForHistory([record({ commission: 15000, logistics: 9000, aiInsights: legacy() })]);
+  for (const [scenario, reply] of [
+    ["сетевой сбой", () => { throw new TypeError("lost response"); }],
+    ["HTTP 503", () => new Response("unavailable", { status: 503 })],
+    ["невалидное тело", () => new Response("invalid json")],
+    ["сбой чтения тела", () => new Response(new ReadableStream({ start: (stream) => stream.error(new Error("truncated")) }))],
+  ]) {
+    it(`${scenario}: один вызов Gateway без повторов`, async () => {
+      gatewayResponse = reply;
+      const response = await route.POST(request());
+      assert.equal(calls.length, 1);
+      const body = await response.json();
+      assert.equal(body.source, "timeweb_gateway_error");
+      assert.equal(body.retryable, false);
+    });
+  }
+
+  it("передаёт диапазоны УПД отдельно от комиссии и логистики", async () => {
+    const payload = payloadForHistory([record({
+      commission: 15000, logistics: 9000, aiInsights: legacy(),
+    })]);
     const metrics = await metricsFor({ ...payload, revenue: 100000, profit: 30000, margin: 30, marketplace: "ozon", fulfillmentMode: "fbs" });
-    const expenses = metrics.расходы;
-    assert.equal(expenses.комиссииМаркетплейса.сумма, 0);
-    assert.equal(expenses.логистика.сумма, 0);
-    assert.equal(expenses.расходыOzonПоУПД.сумма, 15000);
-    assert.equal(expenses.агентскоеВознаграждениеПоУПД.сумма, 9000);
-    assert.equal(expenses.расходыOzonПоУПД.процентОтВыручки, 15);
-    assert.equal(expenses.агентскоеВознаграждениеПоУПД.процентОтВыручки, 9);
-    assert.equal(Object.values(expenses).reduce((sum, item) => sum + item.сумма, 0), 24000, "без двойного учёта старых колонок");
-    assert.equal(metrics.выручка, 100000);
-    assert.equal(metrics.чистаяПрибыль, 30000);
-    assert.equal(metrics.маржаПроцент, 30);
+    assert.deepEqual(metrics.расходы, {
+      расходыOzonПоУПД: "15_to_30",
+      агентскоеВознаграждениеПоУПД: "5_to_15",
+    });
+    assert.deepEqual(metrics.результат, { result: "profit", margin: "30_or_more" });
     assert.equal(metrics.схемаДоставки, "fbs");
+    assert.doesNotMatch(JSON.stringify(metrics), /15000|9000|100000|30000/);
   });
 
-  it("смешанная история передаёт настоящие комиссию/логистику отдельно от УПД", async () => {
-    const payload = payloadForHistory([
-      record({ commission: 15000, logistics: 9000, aiInsights: legacy() }),
-      record({ commission: 12000, logistics: 7000 }),
-    ]);
-    const metrics = await metricsFor({ ...payload, revenue: 200000, profit: 60000, margin: 30 });
-    assert.equal(metrics.расходы.комиссииМаркетплейса.сумма, 12000);
-    assert.equal(metrics.расходы.логистика.сумма, 7000);
-    assert.equal(metrics.расходы.расходыOzonПоУПД.сумма, 15000);
-    assert.equal(metrics.расходы.агентскоеВознаграждениеПоУПД.сумма, 9000);
-    assert.equal(Object.values(metrics.расходы).reduce((sum, item) => sum + item.сумма, 0), 43000);
+  it("смешанная история разделяет категории и возвращает точные денежные факты локально", async () => {
+    const response = await route.POST(request({
+      revenue: 100000.2, profit: 30000.37, margin: 30.04,
+      commission: 16000.42, logistics: 9500.125, updServices: 15000.25, updAgentFee: 9000.5,
+    }));
+    const result = await response.json();
+    assert.equal(result.source, "timeweb_gateway");
+    const wire = JSON.parse(calls[0].messages.find(({ role }) => role === "user").content);
+    assert.deepEqual(wire.расходы, {
+      комиссииМаркетплейса: "under_5", логистика: "under_5",
+      расходыOzonПоУПД: "15_to_30", агентскоеВознаграждениеПоУПД: "5_to_15",
+    });
+    assert.match(result.aiDoc.summary, /100\s000,2 ₽.*30\s000,37 ₽.*30,04%/);
+    assert.match(result.aiDoc.profitLeaks[0].why, /15\s000,25 ₽/);
+    assert.match(result.aiDoc.profitLeaks[1].why, /9\s000,5 ₽/);
   });
 
-  it("копейки и signed-корректировки: сумма четырёх категорий точно равна прежним двум округлённым агрегатам", async () => {
-    const payload = payloadForHistory([
-      record({ commission: 15000.49, logistics: 9000.51, aiInsights: legacy() }),
-      record({ commission: 0.49, logistics: -0.49 }),
-    ]);
-    const metrics = await metricsFor({ ...payload, revenue: 200000.2, profit: 60000.2, margin: 30.04 });
-    const expenses = metrics.расходы;
-    assert.equal(expenses.расходыOzonПоУПД.сумма, 15000);
-    assert.equal(expenses.агентскоеВознаграждениеПоУПД.сумма, 9001);
-    assert.equal(
-      expenses.комиссииМаркетплейса.сумма + expenses.логистика.сумма
-        + expenses.расходыOzonПоУПД.сумма + expenses.агентскоеВознаграждениеПоУПД.сумма,
-      Math.round(payload.commission) + Math.round(payload.logistics),
-      "округление сохраняет прежнюю общую сумму, а не округляет её заново после переноса",
-    );
-    assert.equal(metrics.выручка, 200000);
-    assert.equal(metrics.чистаяПрибыль, 60000);
-    assert.equal(metrics.маржаПроцент, 30);
-  });
-
-  it("старый payload без новых полей сохраняет обычные категории без нулевых УПД-ярлыков", async () => {
-    const metrics = await metricsFor({ revenue: 100000, profit: 30000, margin: 30, commission: 12000, logistics: 7000 });
-    assert.equal(metrics.расходы.комиссииМаркетплейса.сумма, 12000);
-    assert.equal(metrics.расходы.логистика.сумма, 7000);
-    assert.equal(Object.hasOwn(metrics.расходы, "расходыOzonПоУПД"), false);
-    assert.equal(Object.hasOwn(metrics.расходы, "агентскоеВознаграждениеПоУПД"), false);
-  });
-
-  it("нулевые и нечисловые новые поля не выдумывают УПД-расходы", async () => {
+  it("не добавляет отсутствующие категории УПД и не выдумывает результат", async () => {
     const metrics = await metricsFor({ commission: 12000, logistics: 7000, updServices: "15000", updAgentFee: null });
-    assert.equal(Object.hasOwn(metrics.расходы, "расходыOzonПоУПД"), false);
-    assert.equal(Object.hasOwn(metrics.расходы, "агентскоеВознаграждениеПоУПД"), false);
-    assert.equal(metrics.расходы.комиссииМаркетплейса.сумма, 12000);
-    assert.equal(metrics.расходы.логистика.сумма, 7000);
+    assert.deepEqual(metrics.расходы, { комиссииМаркетплейса: "unavailable", логистика: "unavailable" });
+    assert.deepEqual(metrics.результат, { result: "unknown", margin: "unavailable" });
   });
 
-  it("отрицательная УПД-корректировка остаётся отдельной категорией, без abs/clamp и логистики", async () => {
+  it("отрицательная УПД-корректировка остаётся отдельной категорией с признаком кредитования", async () => {
     const metrics = await metricsFor({ revenue: 100000, commission: -1500, logistics: -250, updServices: -1500, updAgentFee: -250 });
-    assert.equal(metrics.расходы.расходыOzonПоУПД.сумма, -1500);
-    assert.equal(metrics.расходы.агентскоеВознаграждениеПоУПД.сумма, -250);
-    assert.equal(metrics.расходы.логистика.сумма, 0);
-    assert.equal(metrics.расходы.комиссииМаркетплейса.сумма, 0);
+    assert.deepEqual(metrics.расходы, { расходыOzonПоУПД: "credit", агентскоеВознаграждениеПоУПД: "credit" });
   });
 });
