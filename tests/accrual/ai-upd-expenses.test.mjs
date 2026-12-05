@@ -368,77 +368,45 @@ describe("AI expenses: настоящий POST profit-advice с изолиров
     });
   }
 
-  it("активный безлимит: агентское вознаграждение УПД не уходит как логистика", async () => {
-    const payload = payloadForHistory([record({ commission: 15000, logistics: 9000, aiInsights: legacy() })]);
+  it("передаёт диапазоны УПД отдельно от комиссии и логистики", async () => {
+    const payload = payloadForHistory([record({
+      commission: 15000, logistics: 9000, aiInsights: legacy(),
+    })]);
     const metrics = await metricsFor({ ...payload, revenue: 100000, profit: 30000, margin: 30, marketplace: "ozon", fulfillmentMode: "fbs" });
-    const expenses = metrics.расходы;
-    assert.equal(expenses.комиссииМаркетплейса.сумма, 0);
-    assert.equal(expenses.логистика.сумма, 0);
-    assert.equal(expenses.расходыOzonПоУПД.сумма, 15000);
-    assert.equal(expenses.агентскоеВознаграждениеПоУПД.сумма, 9000);
-    assert.deepEqual(expenses.расходыOzonПоУПД, { сумма: 15000 });
-    assert.deepEqual(expenses.агентскоеВознаграждениеПоУПД, { сумма: 9000 });
-    assert.equal(Object.values(expenses).reduce((sum, item) => sum + item.сумма, 0), 24000, "без двойного учёта старых колонок");
-    assert.equal(metrics.выручка, 100000);
-    assert.equal(metrics.чистаяПрибыль, 30000);
-    assert.equal(metrics.маржаПроцент, 30);
+    assert.deepEqual(metrics.расходы, {
+      расходыOzonПоУПД: "15_to_30",
+      агентскоеВознаграждениеПоУПД: "5_to_15",
+    });
+    assert.deepEqual(metrics.результат, { result: "profit", margin: "30_or_more" });
     assert.equal(metrics.схемаДоставки, "fbs");
+    assert.doesNotMatch(JSON.stringify(metrics), /15000|9000|100000|30000/);
   });
 
-  it("смешанная история передаёт настоящие комиссию/логистику отдельно от УПД", async () => {
-    const payload = payloadForHistory([
-      record({ commission: 15000, logistics: 9000, aiInsights: legacy() }),
-      record({ commission: 12000, logistics: 7000 }),
-    ]);
-    const metrics = await metricsFor({ ...payload, revenue: 200000, profit: 60000, margin: 30 });
-    assert.equal(metrics.расходы.комиссииМаркетплейса.сумма, 12000);
-    assert.equal(metrics.расходы.логистика.сумма, 7000);
-    assert.equal(metrics.расходы.расходыOzonПоУПД.сумма, 15000);
-    assert.equal(metrics.расходы.агентскоеВознаграждениеПоУПД.сумма, 9000);
-    assert.equal(Object.values(metrics.расходы).reduce((sum, item) => sum + item.сумма, 0), 43000);
+  it("смешанная история разделяет категории и возвращает точные денежные факты локально", async () => {
+    const response = await route.POST(request({
+      revenue: 100000.2, profit: 30000.37, margin: 30.04,
+      commission: 16000.42, logistics: 9500.125, updServices: 15000.25, updAgentFee: 9000.5,
+    }));
+    const result = await response.json();
+    assert.equal(result.source, "timeweb_gateway");
+    const wire = JSON.parse(calls[0].messages.find(({ role }) => role === "user").content);
+    assert.deepEqual(wire.расходы, {
+      комиссииМаркетплейса: "under_5", логистика: "under_5",
+      расходыOzonПоУПД: "15_to_30", агентскоеВознаграждениеПоУПД: "5_to_15",
+    });
+    assert.match(result.aiDoc.summary, /100\s000,2 ₽.*30\s000,37 ₽.*30,04%/);
+    assert.match(result.aiDoc.profitLeaks[0].why, /15\s000,25 ₽/);
+    assert.match(result.aiDoc.profitLeaks[1].why, /9\s000,5 ₽/);
   });
 
-  it("копейки и signed-корректировки: сумма четырёх категорий точно равна прежним двум округлённым агрегатам", async () => {
-    const payload = payloadForHistory([
-      record({ commission: 15000.49, logistics: 9000.51, aiInsights: legacy() }),
-      record({ commission: 0.49, logistics: -0.49 }),
-    ]);
-    const metrics = await metricsFor({ ...payload, revenue: 200000.2, profit: 60000.2, margin: 30.04 });
-    const expenses = metrics.расходы;
-    assert.equal(expenses.расходыOzonПоУПД.сумма, 15000);
-    assert.equal(expenses.агентскоеВознаграждениеПоУПД.сумма, 9001);
-    assert.equal(
-      expenses.комиссииМаркетплейса.сумма + expenses.логистика.сумма
-        + expenses.расходыOzonПоУПД.сумма + expenses.агентскоеВознаграждениеПоУПД.сумма,
-      Math.round(payload.commission) + Math.round(payload.logistics),
-      "округление сохраняет прежнюю общую сумму, а не округляет её заново после переноса",
-    );
-    assert.equal(metrics.выручка, 200000);
-    assert.equal(metrics.чистаяПрибыль, 60000);
-    assert.equal(metrics.маржаПроцент, 30);
-  });
-
-  it("старый payload без новых полей сохраняет обычные категории без нулевых УПД-ярлыков", async () => {
-    const metrics = await metricsFor({ revenue: 100000, profit: 30000, margin: 30, commission: 12000, logistics: 7000 });
-    assert.equal(metrics.расходы.комиссииМаркетплейса.сумма, 12000);
-    assert.equal(metrics.расходы.логистика.сумма, 7000);
-    assert.equal(Object.hasOwn(metrics.расходы, "расходыOzonПоУПД"), false);
-    assert.equal(Object.hasOwn(metrics.расходы, "агентскоеВознаграждениеПоУПД"), false);
-  });
-
-  it("нулевые и нечисловые новые поля не выдумывают УПД-расходы", async () => {
+  it("не добавляет отсутствующие категории УПД и не выдумывает результат", async () => {
     const metrics = await metricsFor({ commission: 12000, logistics: 7000, updServices: "15000", updAgentFee: null });
-    assert.equal(Object.hasOwn(metrics.расходы, "расходыOzonПоУПД"), false);
-    assert.equal(Object.hasOwn(metrics.расходы, "агентскоеВознаграждениеПоУПД"), false);
-    assert.equal(metrics.расходы.комиссииМаркетплейса.сумма, 12000);
-    assert.equal(metrics.расходы.логистика.сумма, 7000);
+    assert.deepEqual(metrics.расходы, { комиссииМаркетплейса: "unavailable", логистика: "unavailable" });
+    assert.deepEqual(metrics.результат, { result: "unknown", margin: "unavailable" });
   });
 
-  it("отрицательная УПД-корректировка остаётся отдельной категорией, без abs/clamp и логистики", async () => {
+  it("отрицательная УПД-корректировка остаётся отдельной категорией с признаком кредитования", async () => {
     const metrics = await metricsFor({ revenue: 100000, commission: -1500, logistics: -250, updServices: -1500, updAgentFee: -250 });
-    assert.equal(metrics.расходы.расходыOzonПоУПД.сумма, -1500);
-    assert.equal(metrics.расходы.агентскоеВознаграждениеПоУПД.сумма, -250);
-    assert.equal(metrics.расходы.логистика.сумма, 0);
-    assert.equal(metrics.расходы.комиссииМаркетплейса.сумма, 0);
+    assert.deepEqual(metrics.расходы, { расходыOzonПоУПД: "credit", агентскоеВознаграждениеПоУПД: "credit" });
   });
 });

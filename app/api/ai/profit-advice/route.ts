@@ -1,3 +1,4 @@
+import { expenseBands, expenseGuidance, financialBands, priorityResponse, productGuidance, readPriorities, selectKnown } from "../_lib/financial-priorities";
 import { aiMarketplace, aiProductReferences } from "../_lib/product-references";
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
@@ -102,6 +103,9 @@ type SanitizedData = {
   revenue: number;
   profit: number;
   margin: number;
+  hasRevenue: boolean;
+  hasProfit: boolean;
+  hasMargin: boolean;
   commission: number;
   logistics: number;
   updServices: number;
@@ -171,11 +175,9 @@ function stripCodeFences(s: string): string {
 
 /** Принимаем ТОЛЬКО нужные бизнес-метрики; ничего лишнего в модель не уходит. */
 function sanitize(input: AnalyzeInput): SanitizedData {
-  // Optional portions of the original saved-column aggregates, not additional
-  // expenses. Partition after the existing whole-ruble rounding so the model's
-  // category total stays identical, including fractional and signed amounts.
-  const updServices = Math.round(num(input.updServices));
-  const updAgentFee = Math.round(num(input.updAgentFee));
+  // The UPD categories are portions of the original saved columns.
+  const updServices = num(input.updServices);
+  const updAgentFee = num(input.updAgentFee);
   const products: ProductRow[] = Array.isArray(input.products)
     ? input.products
         .slice(0, 12)
@@ -187,11 +189,11 @@ function sanitize(input: AnalyzeInput): SanitizedData {
             sku: str(o.sku, 40) || undefined,
             profit:
               typeof o.profit === "number" && Number.isFinite(o.profit)
-                ? Math.round(o.profit)
+                ? o.profit
                 : undefined,
             margin:
               typeof o.margin === "number" && Number.isFinite(o.margin)
-                ? Math.round(o.margin * 10) / 10
+                ? o.margin
                 : undefined,
           };
           return row.name || row.sku ? row : null;
@@ -200,18 +202,21 @@ function sanitize(input: AnalyzeInput): SanitizedData {
     : [];
 
   return {
-    revenue: Math.round(num(input.revenue)),
-    profit: Math.round(num(input.profit)),
-    margin: Math.round(num(input.margin) * 10) / 10,
-    commission: Math.round(num(input.commission)) - updServices,
-    logistics: Math.round(num(input.logistics)) - updAgentFee,
+    revenue: num(input.revenue),
+    hasRevenue: typeof input.revenue === "number" && Number.isFinite(input.revenue),
+    profit: num(input.profit),
+    hasProfit: typeof input.profit === "number" && Number.isFinite(input.profit),
+    margin: num(input.margin),
+    hasMargin: typeof input.margin === "number" && Number.isFinite(input.margin),
+    commission: num(input.commission) - updServices,
+    logistics: num(input.logistics) - updAgentFee,
     updServices,
     updAgentFee,
-    ads: Math.round(num(input.ads)),
-    storage: Math.round(num(input.storage)),
-    cost: Math.round(num(input.cost)),
-    tax: Math.round(num(input.tax)),
-    other: Math.round(num(input.other_expenses)),
+    ads: num(input.ads),
+    storage: num(input.storage),
+    cost: num(input.cost),
+    tax: num(input.tax),
+    other: num(input.other_expenses),
     marketplace: aiMarketplace(input.marketplace),
     fulfillmentMode: coerceFulfillment(input.fulfillmentMode),
     productsWithoutCost: Math.round(num(input.productsWithoutCost)),
@@ -223,58 +228,34 @@ function sanitize(input: AnalyzeInput): SanitizedData {
 
 function buildPrompt(d: SanitizedData) {
   const productRefs = aiProductReferences(d.products);
-  const hasUpd = d.updServices !== 0 || d.updAgentFee !== 0;
-
+  const expenses = {
+    себестоимость: d.cost,
+    комиссииМаркетплейса: d.commission,
+    логистика: d.logistics,
+    расходыOzonПоУПД: d.updServices,
+    агентскоеВознаграждениеПоУПД: d.updAgentFee,
+    реклама: d.ads,
+    хранение: d.storage,
+    налог: d.tax,
+    прочее: d.other,
+  };
   const system = [
-    "Помоги продавцу расставить приоритеты проверки расходов и товаров.",
-    "Опирайся на переданный расчёт. Выбери до пяти текущих положительных статей расходов и до двенадцати товаров, которые нужно проверить первыми.",
-    "Учитывай величину расходов и статус товара. Убыточные товары приоритетны. Для unknown не делай вывод о прибыльности.",
-    "Возвращай только ключи из объекта расходы и временные метки ref из списка товары.",
-    "Не добавляй текст, суммы, проценты, сценарии экономии, прогнозы или обещания. Пользователь не задал допущений для сценарного расчёта.",
-    'Ответ должен быть одним объектом JSON: {"expensePriorities":["ключ статьи"],"productPriorities":["ref товара"]}. Если применимых статей или товаров нет, верни пустой массив.',
+    "Помоги продавцу расставить приоритеты проверки расходов и товаров по диапазонам долей выручки.",
+    "Учитывай категории расходов и статус товара. Убыточные товары приоритетны. Для unknown не делай вывод о прибыльности.",
+    priorityResponse,
   ].join("\n");
-
-  const metrics = {
+  const user = JSON.stringify({
     площадка: d.marketplace,
     схемаДоставки: d.fulfillmentMode,
-    выручка: d.revenue,
-    чистаяПрибыль: d.profit,
-    маржаПроцент: d.margin,
-    расходы: {
-      себестоимость: { сумма: d.cost },
-      комиссииМаркетплейса: { сумма: d.commission },
-      логистика: { сумма: d.logistics },
-      ...(hasUpd ? {
-        расходыOzonПоУПД: { сумма: d.updServices },
-        агентскоеВознаграждениеПоУПД: { сумма: d.updAgentFee },
-      } : {}),
-      реклама: { сумма: d.ads },
-      хранение: { сумма: d.storage },
-      налог: { сумма: d.tax },
-      прочее: { сумма: d.other },
-    },
-    товаровБезСебестоимости: d.productsWithoutCost,
+    результат: financialBands(d.hasProfit ? d.profit : null, d.hasMargin ? d.margin : null, d.revenue),
+    расходы: expenseBands(expenses, d.revenue),
+    естьТоварыБезСебестоимости: d.productsWithoutCost > 0,
     товары: productRefs.externalRows,
-  };
-
-  const user = JSON.stringify(metrics);
-
-  return { system, user, productRefs, expenses: metrics.расходы };
+  });
+  return { system, user, productRefs, expenses };
 }
 
 // ---------- валидация ответа модели ----------
-
-const expenseGuidance = {
-  себестоимость: ["Себестоимость", "Сверьте закупочные цены в каталоге со счетами поставщиков по товарам с наибольшими продажами."],
-  комиссииМаркетплейса: ["Комиссии маркетплейса", "Сравните удержания по заказам с тарифами товарных категорий."],
-  логистика: ["Логистика", "Сверьте начисления за доставку и возвраты по заказам."],
-  расходыOzonПоУПД: ["Расходы Ozon по УПД", "Сверьте статью с УПД. Используйте расшифровку услуг, если она доступна."],
-  агентскоеВознаграждениеПоУПД: ["Агентское вознаграждение по УПД", "Сверьте начисление с агентским отчётом и отдельной строкой УПД."],
-  реклама: ["Реклама", "Сопоставьте расходы кампаний с продажами и маржой тех же товаров."],
-  хранение: ["Хранение", "Проверьте начисления за хранение и список залежавшихся товаров."],
-  налог: ["Налог", "Сверьте налоговую базу и учтённые начисления с расчётными документами."],
-  прочее: ["Прочие расходы", "Разнесите прочие расходы по операциям и проверьте повторы."],
-} as const;
 
 const logisticsGuidance: Partial<Record<FulfillmentMode, string>> = {
   fbo: "Сверьте поставки, складские начисления и доставку по заказам.",
@@ -283,36 +264,18 @@ const logisticsGuidance: Partial<Record<FulfillmentMode, string>> = {
   mixed: "Сверьте расходы отдельно по каждой схеме доставки.",
 };
 
-const productGuidance = {
-  loss: ["Товар убыточный по текущему расчёту.", "Сверьте его цену, себестоимость, комиссии и логистику по заказам."],
-  low_margin: ["У товара низкая маржа по текущему расчёту.", "Проверьте цену, себестоимость и расходы по заказам."],
-  unknown: ["Прибыльность товара не определена.", "Добавьте недостающую себестоимость и сверенные расходы по товару."],
-  other: ["Отдельный признак убыточности или низкой маржи не установлен.", "Сверьте товарные расходы и цену перед изменением условий продаж."],
-} as const;
-
 const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const amountText = (value: number) => money.format(value) + " ₽";
 
-function selectKnown<T>(priorities: unknown[], facts: Map<string, T>, limit: number): T[] {
-  const selected: T[] = [];
-  for (const id of new Set(priorities)) {
-    if (typeof id !== "string") continue;
-    const fact = facts.get(id);
-    if (fact !== undefined) selected.push(fact);
-    if (selected.length === limit) break;
-  }
-  return selected.length > 0 ? selected : [...facts.values()].slice(0, limit);
-}
-
 /** Model output is a selection of known facts. No model-authored prose is rendered. */
 function groundAdvice(raw: unknown, data: SanitizedData, prompt: ReturnType<typeof buildPrompt>): AiDoc | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const { expensePriorities, productPriorities } = raw as Record<string, unknown>;
-  if (!Array.isArray(expensePriorities) || !Array.isArray(productPriorities)) return null;
+  const priorities = readPriorities(raw);
+  if (!priorities) return null;
+  const { expensePriorities, productPriorities } = priorities;
 
   const expenses = new Map<string, ProfitLeak>();
-  const entries = Object.entries(prompt.expenses).sort((a, b) => b[1].сумма - a[1].сумма);
-  for (const [id, { сумма }] of entries) {
+  const entries = Object.entries(prompt.expenses).sort((a, b) => b[1] - a[1]);
+  for (const [id, сумма] of entries) {
     if (сумма <= 0) continue;
     const [title, guidance] = expenseGuidance[id as keyof typeof expenseGuidance];
     const share = data.revenue > 0 ? сумма / data.revenue * 100 : null;
@@ -345,9 +308,12 @@ function groundAdvice(raw: unknown, data: SanitizedData, prompt: ReturnType<type
       expectedEffect: "Проверить полноту исходных данных расчёта.",
     });
   }
-  const verdict = data.profit < 0 ? "За этот период получен убыток." :
+  const verdict = !data.hasProfit ? "Чистый результат не указан." : data.profit < 0 ? "За этот период получен убыток." :
     data.profit > 0 ? "За этот период получена прибыль." : "За этот период чистый результат равен нулю.";
-  const summary = `Выручка ${amountText(data.revenue)}, чистый результат ${amountText(data.profit)}, маржа ${money.format(data.margin)}%.`;
+  const revenueText = data.hasRevenue ? `Выручка ${amountText(data.revenue)}` : "Выручка не указана";
+  const profitText = data.hasProfit ? `чистый результат ${amountText(data.profit)}` : "чистый результат не указан";
+  const marginText = data.hasMargin && data.revenue > 0 ? `, маржа ${money.format(data.margin)}%` : "";
+  const summary = `${revenueText}, ${profitText}${marginText}.`;
 
   return { verdict, summary, profitLeaks, skuInsights, actionPlan };
 }

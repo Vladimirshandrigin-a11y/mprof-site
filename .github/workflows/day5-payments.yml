@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [mprof-production, codex/mprof-release-20261214, codex/qa-cutover-acceptance-20261203]
   push:
-    branches: [fix/day5-payment-intents-2026-11-25, codex/qa-cutover-acceptance-20261203]
+    branches: [fix/day5-payment-intents-2026-11-25, codex/qa-cutover-acceptance-20261203, codex/luna-aggregate-privacy-20261205]
   workflow_dispatch:
 
 permissions:
