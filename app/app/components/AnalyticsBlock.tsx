@@ -1310,7 +1310,7 @@ type AiDoc = {
   moneyBreakdown: {
     label: string;
     amount: number;
-    percent: number;
+    percent: number | null;
     comment: string;
   }[];
   profitLeaks: {
@@ -1324,8 +1324,8 @@ type AiDoc = {
     sku: string;
     name: string;
     problem: string;
-    profit: number;
-    margin: number;
+    profit: number | null;
+    margin: number | null;
     action: string;
   }[];
   risks: {
@@ -2413,7 +2413,7 @@ function coerceAiDoc(raw: unknown): AiDoc | undefined {
     moneyBreakdown: arr(o.moneyBreakdown).map((m) => ({
       label: aiStr(m.label),
       amount: aiNum(m.amount),
-      percent: aiNum(m.percent),
+      percent: typeof m.percent === "number" && Number.isFinite(m.percent) ? m.percent : null,
       comment: aiStr(m.comment),
     })),
     profitLeaks: arr(o.profitLeaks).map((l) => ({
@@ -2427,8 +2427,8 @@ function coerceAiDoc(raw: unknown): AiDoc | undefined {
       sku: aiStr(s.sku),
       name: aiStr(s.name),
       problem: aiStr(s.problem),
-      profit: aiNum(s.profit),
-      margin: aiNum(s.margin),
+      profit: typeof s.profit === "number" && Number.isFinite(s.profit) ? s.profit : null,
+      margin: typeof s.margin === "number" && Number.isFinite(s.margin) ? s.margin : null,
       action: aiStr(s.action),
     })),
     risks: arr(o.risks).map((r) => ({
@@ -2505,10 +2505,10 @@ function buildBookPagesFromAiDoc(
   const p2: AiItem[] = doc.moneyBreakdown.map((m) => ({
     kind: "bar" as const,
     label: m.label,
-    pct: m.percent,
+    pct: m.percent ?? 0,
     amount: m.amount,
     tone: "exp" as AiItemTone,
-    valueText: `${fmt(m.amount)} ₽ · ${m.percent.toFixed(1)}%`,
+    valueText: `${fmt(m.amount)} ₽${m.percent === null ? "" : ` · ${m.percent.toFixed(1)}%`}`,
     comment: m.comment || undefined,
   }));
 
@@ -2529,9 +2529,9 @@ function buildBookPagesFromAiDoc(
     return {
       kind: "card" as const,
       problem: s.problem ? `${head} — ${s.problem}` : head,
-      why: `Прибыль ${fmt(s.profit)} ₽ · маржа ${s.margin.toFixed(1)}%`,
+      why: [s.profit === null ? "" : `Прибыль ${fmt(s.profit)} ₽`, s.margin === null ? "" : `маржа ${s.margin.toFixed(1)}%`].filter(Boolean).join(" · ") || "Недостаточно данных",
       action: s.action,
-      tone: (s.profit < 0 ? "bad" : "warn") as AiTone,
+      tone: (s.profit !== null && s.profit < 0 ? "bad" : "warn") as AiTone,
     };
   });
 

@@ -99,7 +99,7 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
     return { metrics, output };
   }
 
-  it("profit-advice sends numeric rows and restores only known references", async () => {
+  it("profit-advice sends ranges and restores only known references", async () => {
     document = ({ товары: [{ ref }] }) => ({
       expensePriorities: [], productPriorities: [ref, unknownRef],
       summary: `Проверьте ${ref} и сэкономьте 17%`,
@@ -108,7 +108,9 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
     assert.equal(metrics.площадка, "unknown");
     assert.equal(Object.hasOwn(metrics, "период"), false);
     assert.equal(metrics.схемаДоставки, "unknown");
-    assert.equal(metrics.чистаяПрибыль, -250);
+    assert.deepEqual(metrics.результат, { result: "loss", margin: "negative" });
+    assert.doesNotMatch(JSON.stringify(metrics), /10000|-250|-2\.5/);
+    assert.match(output.aiDoc.summary, /10\s000 ₽.*250 ₽/);
     assert.deepEqual(metrics.товары, [{ ref: metrics.товары[0].ref, status: "loss" }]);
     assert.doesNotMatch(JSON.stringify(output.aiDoc), /17%|сэкономьте/);
     assert.deepEqual(output.aiDoc.skuInsights, [
@@ -120,32 +122,59 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
     document = (metrics) => {
       const [{ ref }] = metrics.товары_топ15;
       return {
-        diagnosis: { mainConclusion: "Убыток составляет 250 ₽" },
-        finalActions: [{ title: "Сверить расходы", action: "Проверить документы" }],
-        skuAudit: [
-          { sku: ref, name: ref, profit: 12345, margin: 55, action: "Сверить расходы" },
-          { sku: unknownRef, name: unknownRef, profit: 5, margin: 1 },
-        ],
+        expensePriorities: ["логистика", "реклама", "unknown"],
+        productPriorities: [ref, unknownRef],
+        diagnosis: { mainConclusion: "Фиктивная экономия 12345 ₽" },
       };
     };
     const { metrics, output } = await request(analyze, "analyze", {
-      ...input, marketplace: "wb", period: "2026-10-27",
+      ...input, ads: 789.01, logistics: 1234.56, marketplace: "wb", period: "2026-10-27",
       recentCalcs: [
         { marketplace: "wb", revenue: 21021, profit: -55, margin: -0.5, note: privateName },
         { marketplace: "wb", revenue: 19019, profit: -50, margin: -0.5, id: privateSku },
       ],
     });
     assert.equal(metrics.маркетплейс, "wb");
-    assert.equal(metrics.чистая_прибыль, -250);
+    assert.deepEqual(metrics.результат, { result: "loss", margin: "negative" });
+    assert.deepEqual(metrics.расходы, { реклама: "5_to_15", логистика: "5_to_15" });
+    assert.match(output.aiDoc.diagnosis.mainConclusion, /250 ₽.*10\s000 ₽/);
+    assert.deepEqual(output.aiDoc.profitLeaks.map(({ title, amount }) => [title, amount]), [["Логистика", 1234.56], ["Реклама", 789.01]]);
+    assert.equal(output.aiDoc.sevenDayPlan.length, 7);
+    assert.doesNotMatch(JSON.stringify(output), /12345|Фиктивная/);
     assert.deepEqual(metrics.сравнение_расчётов, { выручка: "выше", прибыль: "ниже", маржа: "без изменений" });
     for (const key of ["период_отчёта", "последние_расчёты", "убыточные_товары", "низкомаржинальные_товары", "зарплата", "выплаты_партнёрам"]) {
       assert.equal(Object.hasOwn(metrics, key), false, key);
     }
-    assert.doesNotMatch(JSON.stringify(metrics), /21021|19019|7077|9099/);
+    assert.doesNotMatch(JSON.stringify(metrics), /21021|19019|7077|9099|1234\.56|789\.01|10000|-250|-2\.5/);
     assert.deepEqual(metrics.товары_топ15, [{ ref: metrics.товары_топ15[0].ref, status: "loss" }]);
     assert.deepEqual(output.aiDoc.skuAudit.map(({ name, sku, profit, margin }) => ({ name, sku, profit, margin })), [
       { name: privateName, sku: privateSku, profit: -250, margin: -2.5 },
     ]);
+  });
+
+  it("separates profitable periods and missing product facts without inventing zeroes", async () => {
+    document = ({ товары_топ15 }) => ({
+      expensePriorities: ["хранение"], productPriorities: [товары_топ15[1].ref, товары_топ15[0].ref],
+    });
+    const data = {
+      revenue: 71683.12, profit: 18201.37, margin: 25.39, storage: 4818.21,
+      products: [{ name: privateName, sku: privateSku, profit: 123.45, margin: 9.87 }, { name: "QA B" }],
+    };
+    const { metrics, output } = await request(analyze, "analyze", data);
+    assert.deepEqual(metrics.результат, { result: "profit", margin: "15_to_30" });
+    assert.doesNotMatch(JSON.stringify(metrics), /71683|18201|25\.39|4818|123\.45|9\.87|QA B/);
+    assert.deepEqual(output.aiDoc.skuAudit.map(({ profit, margin }) => [profit, margin]), [[null, null], [123.45, 9.87]]);
+    assert.equal(output.aiDoc.moneyBreakdown[0].amount, 4818.21);
+    assert.match(output.aiDoc.diagnosis.mainConclusion, /18\s201,37 ₽.*71\s683,12 ₽.*25,39%/);
+  });
+
+  it("reports missing headline values without calculating a share or claiming break-even", async () => {
+    document = { expensePriorities: [], productPriorities: [] };
+    const { metrics, output } = await request(analyze, "analyze", { cost: 31.52 });
+    assert.deepEqual(metrics.результат, { result: "unknown", margin: "unavailable" });
+    assert.equal(metrics.расходы.себестоимость, "unavailable");
+    assert.equal(output.aiDoc.moneyBreakdown[0].percent, null);
+    assert.match(output.aiDoc.diagnosis.mainConclusion, /не указан/);
   });
 
   it("blocks both routes for a single-purchase account before any Gateway request", async () => {

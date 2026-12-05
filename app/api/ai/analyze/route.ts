@@ -1,3 +1,7 @@
+import {
+  expenseBands, expenseGuidance, financialBands, priorityResponse,
+  productGuidance, readPriorities, selectKnown,
+} from "../_lib/financial-priorities";
 import { aiMarketplace, aiProductReferences } from "../_lib/product-references";
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
@@ -161,10 +165,7 @@ export type AiAnalysisDoc = {
 };
 
 // ---------- готовые данные 7 страниц AI Аналитики (контракт с фронтом) ----------
-// Это структура, которую модель Timeweb GPT-5 mini возвращает строгим JSON, а
-// фронт рендерит как «книжку». Числа берёт модель из переданных агрегатов —
-// новых сумм не выдумывает (см. промпт). Лежит в ответе под ключом aiDoc,
-// чтобы не конфликтовать с legacy-полем profitLeaks (другой формы).
+// Клиентская книжка собирается из фактов расчёта по выбранным моделью приоритетам.
 export type AiRiskLevel = "low" | "medium" | "high";
 
 export type AiDoc = {
@@ -176,7 +177,7 @@ export type AiDoc = {
   moneyBreakdown: {
     label: string;
     amount: number;
-    percent: number;
+    percent: number | null;
     comment: string;
   }[];
   profitLeaks: {
@@ -190,8 +191,8 @@ export type AiDoc = {
     sku: string;
     name: string;
     problem: string;
-    profit: number;
-    margin: number;
+    profit: number | null;
+    margin: number | null;
     action: string;
   }[];
   risks: {
@@ -275,6 +276,9 @@ function sanitizeInput(p: AnalyzeInput) {
     revenue: num(p.revenue),
     profit: num(p.profit),
     margin: num(p.margin),
+    hasRevenue: isFinNum(p.revenue),
+    hasProfit: isFinNum(p.profit),
+    hasMargin: isFinNum(p.margin),
     commission: num(p.commission),
     logistics: num(p.logistics),
     ads: num(p.ads),
@@ -367,7 +371,7 @@ function buildFallback(
   let mainProblem: string;
   if (margin <= 0) {
     mainProblem =
-      "Расчёт показывает убыток — суммарные расходы превышают выручку";
+      "Проверьте чистый результат и состав расходов";
   } else if (highExpenses.length > 0) {
     mainProblem = `Высокая доля ${highExpenses[0].area.toLowerCase()} (${highExpenses[0].pct}% от выручки) снижает чистую прибыль`;
   } else {
@@ -386,26 +390,26 @@ function buildFallback(
   // 1. Маржа (всегда)
   if (margin <= 0) {
     keyInsights.push({
-      title: "Убыток по расчёту",
-      description: `Чистая прибыль: ${fmtRub(d.profit)}. Суммарные расходы превышают выручку — продажи убыточны.`,
+      title: d.hasProfit && d.profit < 0 ? "Убыток по расчёту" : "Проверка чистого результата",
+      description: `Чистый результат по расчёту: ${fmtRub(d.profit)}. Сверьте состав расходов.`,
       severity: "high",
     });
   } else if (margin <= 8) {
     keyInsights.push({
       title: "Критически низкая маржа",
-      description: `Маржа ${margin.toFixed(1)}% — минимальный запас прочности. Рост комиссии или логистики на 2–3% даст убыток.`,
+      description: `Маржа ${margin.toFixed(1)}% — минимальный запас прочности. Проверьте влияние комиссии и логистики на результат.`,
       severity: "high",
     });
   } else if (margin <= 15) {
     keyInsights.push({
       title: "Маржа ниже среднего",
-      description: `Маржа ${margin.toFixed(1)}% — ниже комфортного уровня (15–25%) для маркетплейсов. Чистая прибыль ${fmtRub(d.profit)}.`,
+      description: `Маржа ${margin.toFixed(1)}% по текущему расчёту. Чистая прибыль ${fmtRub(d.profit)}.`,
       severity: "medium",
     });
   } else {
     keyInsights.push({
       title: "Хорошая маржа",
-      description: `Маржа ${margin.toFixed(1)}% — выше среднего по маркетплейсам. Чистая прибыль ${fmtRub(d.profit)} при выручке ${fmtRub(r)}.`,
+      description: `Маржа ${margin.toFixed(1)}% по текущему расчёту. Чистая прибыль ${fmtRub(d.profit)} при выручке ${fmtRub(r)}.`,
       severity: "low",
     });
   }
@@ -414,13 +418,13 @@ function buildFallback(
   if (adsPct > 15) {
     keyInsights.push({
       title: "Высокие расходы на рекламу",
-      description: `Реклама ${fmtRub(d.ads)} — это ${adsPct}% выручки. Норма для маркетплейсов — до 10–15%. Превышение на ${(adsPct - 12).toFixed(1)}%.`,
+      description: `Реклама ${fmtRub(d.ads)} — это ${adsPct}% выручки. Проверьте расходы и продажи кампаний.`,
       severity: adsPct > 20 ? "high" : "medium",
     });
   } else if (d.ads > 0) {
     keyInsights.push({
       title: "Реклама в норме",
-      description: `Расходы на рекламу ${fmtRub(d.ads)} (${adsPct}%) — в пределах нормы для маркетплейсов.`,
+      description: `Расходы на рекламу ${fmtRub(d.ads)} (${adsPct}%).`,
       severity: "low",
     });
   }
@@ -444,7 +448,7 @@ function buildFallback(
   if (logPct > 18) {
     keyInsights.push({
       title: "Высокая логистика",
-      description: `Логистика ${fmtRub(d.logistics)} (${logPct}%) — выше нормы. Возможен высокий % возвратов или крупногабаритный товар.`,
+      description: `Логистика ${fmtRub(d.logistics)} (${logPct}%) — проверьте детализацию доставки и возвратов.`,
       severity: "medium",
     });
   } else if (d.logistics > 0 && keyInsights.length < 3) {
@@ -484,7 +488,7 @@ function buildFallback(
   const profitLeaks: ProfitLeak[] = expenseList.map((e) => ({
     area: e.area,
     amount: Math.round(e.amount),
-    comment: `${e.pct}% от выручки${e.pct > e.warnAt ? " — выше нормы" : ""}`,
+    comment: `${e.pct}% от выручки${e.pct > e.warnAt ? " — проверьте детализацию" : ""}`,
   }));
   if (d.updServicesTotal > 0) {
     profitLeaks.push({
@@ -522,32 +526,32 @@ function buildFallback(
     recommendedActions.push({
       priority: p++,
       action: "Снизить расходы на рекламу",
-      why: `Реклама ${fmtRub(d.ads)} — это ${adsPct}% выручки при норме 10–15%`,
-      expectedEffect: `Экономия до ${fmtRub(d.ads * 0.2)} в месяц при сокращении ставок на неэффективных кампаниях`,
+      why: `Реклама ${fmtRub(d.ads)} — это ${adsPct}% выручки`,
+      expectedEffect: `Проверка фактических затрат по кампаниям`,
     });
   } else if (d.ads > 0 && adsPct < 5) {
     recommendedActions.push({
       priority: p++,
       action: "Рассмотреть увеличение рекламного бюджета",
       why: `Реклама ${adsPct}% — возможно, низкая видимость товаров на площадке`,
-      expectedEffect: "Рост выручки может перекрыть рекламные расходы при правильном таргетинге",
+      expectedEffect: "Получить данные о продажах и расходах по кампаниям",
     });
   }
 
   // Маржа / цена
-  if (margin <= 0) {
+  if (d.hasProfit && d.profit < 0) {
     recommendedActions.push({
       priority: p++,
       action: "Срочно пересмотреть ценообразование",
-      why: `Расчёт убыточен: ${fmtRub(d.profit)}. Каждая продажа приносит убыток`,
-      expectedEffect: "Выход в безубыток при повышении цены или снижении себестоимости",
+      why: `Расчёт убыточен: ${fmtRub(d.profit)}. сверьте результат по каждому товару`,
+      expectedEffect: "Проверить вклад цены и себестоимости в результат",
     });
-  } else if (margin < 10) {
+  } else if (d.hasMargin && margin < 10) {
     recommendedActions.push({
       priority: p++,
       action: "Пересмотреть цену или пересчитать себестоимость",
-      why: `Маржа ${margin.toFixed(1)}% — критически низкий запас. Любой рост расходов даст убыток`,
-      expectedEffect: `Повышение маржи до 15% добавит к прибыли ${fmtRub(d.profit)} примерно ${fmtRub(r * 0.05)}`,
+      why: `Маржа ${margin.toFixed(1)}% — критически низкий запас. сверьте статьи расходов`,
+      expectedEffect: `Проверить, какие расходы снижают маржу`,
     });
   }
 
@@ -557,7 +561,7 @@ function buildFallback(
       priority: p++,
       action: "Проверить категорию размещения товара",
       why: `Комиссия ${fmtRub(d.commission)} (${commPct}%) — выглядит высокой для данной категории`,
-      expectedEffect: "Снижение комиссии на 5% сэкономит " + fmtRub(r * 0.05) + " при той же выручке",
+      expectedEffect: "Сверить начисленную комиссию с условиями площадки",
     });
   }
 
@@ -576,8 +580,8 @@ function buildFallback(
     recommendedActions.push({
       priority: p++,
       action: "Проверить причины высокой логистики",
-      why: `Логистика ${fmtRub(d.logistics)} (${logPct}%) — выше нормы. Возможны возвраты или нерациональная упаковка`,
-      expectedEffect: "Сокращение логистики на 3-5% даст экономию " + fmtRub(d.logistics * 0.04),
+      why: `Логистика ${fmtRub(d.logistics)} (${logPct}%) — проверьте детализацию. Возможны возвраты или нерациональная упаковка`,
+      expectedEffect: "Уточнить состав логистических затрат",
     });
   }
 
@@ -590,7 +594,7 @@ function buildFallback(
       priority: p++,
       action: `Разобраться с убыточными товарами (${lossProducts.length} шт.)`,
       why: `${lossProducts.length} товаров приносят убыток — они тянут общую прибыль вниз`,
-      expectedEffect: "Снятие убыточных позиций или пересмотр цен улучшит общий результат",
+      expectedEffect: "Оценить цену и состав расходов по каждой позиции",
     });
   }
 
@@ -608,8 +612,8 @@ function buildFallback(
       recommendedActions.push({
         priority: p++,
         action: "Провести ABC-анализ товарного портфеля",
-        why: "Выявить 20% товаров, которые дают 80% прибыли",
-        expectedEffect: "Концентрация бюджета на прибыльных позициях повышает общую маржу",
+        why: "Определить вклад товаров в прибыль по отчёту",
+        expectedEffect: "Уточнить вклад товаров в итоговый результат",
       });
     }
     if (recommendedActions.length < 3 && r > 0) {
@@ -644,343 +648,6 @@ function buildFallback(
     missingData,
   };
 }
-
-// ---------- нормализация ответа OpenAI ----------
-
-function toStr(v: unknown, maxLen = 300): string {
-  return typeof v === "string" ? v.trim().slice(0, maxLen) : "";
-}
-
-function toNum(v: unknown): number {
-  return isFinNum(v) ? v : 0;
-}
-
-function normalizeKeyInsights(raw: unknown): KeyInsight[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .slice(0, 4)
-    .map((item) => {
-      if (!item || typeof item !== "object") return null;
-      const o = item as Record<string, unknown>;
-      const sev = o.severity;
-      return {
-        title: toStr(o.title, 80),
-        description: toStr(o.description, 300),
-        severity: (sev === "high" || sev === "medium" || sev === "low"
-          ? sev
-          : "medium") as KeyInsight["severity"],
-      };
-    })
-    .filter((x): x is KeyInsight => !!x && x.title.length > 0);
-}
-
-function normalizeProfitLeaks(raw: unknown): ProfitLeak[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .slice(0, 8)
-    .map((item) => {
-      if (!item || typeof item !== "object") return null;
-      const o = item as Record<string, unknown>;
-      return {
-        area: toStr(o.area, 40) || "Прочее",
-        amount: isFinNum(o.amount) ? Math.round(o.amount) : null,
-        comment: toStr(o.comment, 200),
-      };
-    })
-    .filter((x): x is ProfitLeak => x !== null);
-}
-
-function normalizeProductRisks(raw: unknown): ProductRisk[] {
-  if (!Array.isArray(raw)) return [];
-  const out: ProductRisk[] = [];
-  for (const item of raw.slice(0, 5)) {
-    if (!item || typeof item !== "object") continue;
-    const o = item as Record<string, unknown>;
-    const name = toStr(o.name, 80) || "Товар";
-    if (!name) continue;
-    out.push({
-      name,
-      sku: toStr(o.sku, 40) || undefined,
-      reason: toStr(o.reason, 200),
-      action: toStr(o.action, 200),
-    });
-  }
-  return out;
-}
-
-function normalizeRecommendedActions(raw: unknown): RecommendedAction[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .slice(0, 4)
-    .map((item, idx) => {
-      if (!item || typeof item !== "object") return null;
-      const o = item as Record<string, unknown>;
-      return {
-        priority: isFinNum(o.priority) ? Math.round(o.priority) : idx + 1,
-        action: toStr(o.action, 200),
-        why: toStr(o.why, 200),
-        expectedEffect: toStr(o.expectedEffect, 200),
-      };
-    })
-    .filter((x): x is RecommendedAction => x !== null && x.action.length > 0);
-}
-
-function normalizeAiResult(raw: unknown): AiResult | null {
-  if (!raw || typeof raw !== "object") return null;
-  const o = raw as Record<string, unknown>;
-
-  const summary = toStr(o.summary, 600);
-  const healthScore = clamp(0, 100, Math.round(toNum(o.healthScore)));
-  const mainProblem = toStr(o.mainProblem, 300);
-  const keyInsights = normalizeKeyInsights(o.keyInsights);
-  const profitLeaks = normalizeProfitLeaks(o.profitLeaks);
-  const productRisks = normalizeProductRisks(o.productRisks);
-  const recommendedActions = normalizeRecommendedActions(o.recommendedActions);
-  const missingData = Array.isArray(o.missingData)
-    ? (o.missingData as unknown[])
-        .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-        .map((x) => x.trim().slice(0, 200))
-        .slice(0, 5)
-    : [];
-
-  // считаем ответ невалидным только если нет ни summary, ни одного инсайта
-  if (!summary && keyInsights.length === 0 && recommendedActions.length === 0) {
-    return null;
-  }
-
-  return {
-    source: "timeweb_gateway",
-    summary,
-    healthScore,
-    mainProblem,
-    keyInsights,
-    profitLeaks,
-    productRisks,
-    recommendedActions,
-    missingData,
-  };
-}
-
-// ---------- нормализация нового формата { summary, pages } ----------
-
-const PAGE_TYPES: AiPageType[] = [
-  "summary",
-  "expense_structure",
-  "profit_leaks",
-  "sku",
-  "actions",
-  "risks",
-  "plan",
-];
-
-/** Терпимо приводим к массиву коротких строк: принимаем массив ИЛИ строку
- *  (с переносами/точками) — модель иногда отдаёт text вместо lines. */
-function toStrArr(raw: unknown, maxItems: number, maxLen: number): string[] {
-  let parts: string[];
-  if (typeof raw === "string") {
-    parts = raw.split(/\r?\n|(?<=[.!?])\s+(?=[А-ЯA-ZЁ0-9])/);
-  } else if (Array.isArray(raw)) {
-    parts = raw.map((x) => (typeof x === "string" ? x : ""));
-  } else {
-    return [];
-  }
-  return parts
-    .map((s) => s.replace(/\s+/g, " ").trim())
-    .filter((s) => s.length > 0)
-    .slice(0, maxItems)
-    .map((s) => s.slice(0, maxLen));
-}
-
-function normalizeMetrics(raw: unknown): AiMetric[] {
-  if (!Array.isArray(raw)) return [];
-  const out: AiMetric[] = [];
-  for (const item of raw.slice(0, 8)) {
-    if (!item || typeof item !== "object") continue;
-    const o = item as Record<string, unknown>;
-    const label = toStr(o.label, 48);
-    if (!label) continue;
-    const shareRaw = isFinNum(o.share)
-      ? (o.share as number)
-      : isFinNum(o.pct)
-      ? (o.pct as number)
-      : null;
-    const tone = o.tone;
-    out.push({
-      label,
-      value: toStr(o.value, 40),
-      share: shareRaw === null ? null : Math.round(shareRaw * 10) / 10,
-      tone:
-        tone === "good" || tone === "warning" || tone === "bad"
-          ? tone
-          : "neutral",
-    });
-  }
-  return out;
-}
-
-/** Строгий, но терпимый парсер { summary, pages }. Пустые страницы выкидываем,
- *  чтобы во фронте не было пустых слайдов. null → уходим в fallback. */
-function normalizeAnalysisDoc(raw: unknown): AiAnalysisDoc | null {
-  if (!raw || typeof raw !== "object") return null;
-  const o = raw as Record<string, unknown>;
-  const s = (
-    o.summary && typeof o.summary === "object" ? o.summary : {}
-  ) as Record<string, unknown>;
-  const ps = s.profitStatus;
-  const summary = {
-    mainConclusion: toStr(s.mainConclusion, 300),
-    profitStatus: (ps === "good" || ps === "warning" || ps === "bad"
-      ? ps
-      : "warning") as ProfitStatus,
-    mainProblem: toStr(s.mainProblem, 300),
-    mainAction: toStr(s.mainAction, 300),
-  };
-
-  const rawPages = Array.isArray(o.pages) ? o.pages : [];
-  const pages: AiBookPageDoc[] = [];
-  rawPages.slice(0, 9).forEach((item, idx) => {
-    if (!item || typeof item !== "object") return;
-    const p = item as Record<string, unknown>;
-    const typ = PAGE_TYPES.includes(p.type as AiPageType)
-      ? (p.type as AiPageType)
-      : PAGE_TYPES[Math.min(idx, PAGE_TYPES.length - 1)];
-    const lines = toStrArr(p.lines ?? p.text, 8, 220);
-    const metrics = normalizeMetrics(p.metrics);
-    const actions = toStrArr(p.actions, 6, 240);
-    const risks = toStrArr(p.risks, 6, 240);
-    // Пустую страницу не добавляем (не показываем пустых слайдов).
-    if (lines.length + metrics.length + actions.length + risks.length === 0) {
-      return;
-    }
-    pages.push({
-      title: toStr(p.title, 60) || typ,
-      type: typ,
-      lines,
-      metrics,
-      actions,
-      risks,
-    });
-  });
-
-  // Считаем валидным, если есть главный вывод и достаточно наполненных страниц.
-  if (pages.length === 0) return null;
-  if (!summary.mainConclusion && pages.length < 3) return null;
-  return { summary, pages };
-}
-
-/** Строгий, но терпимый парсер нового контракта 7 страниц (aiDoc).
- *  Пустые секции выкидываем; слишком скудный ответ → null (уходим в fallback,
- *  чтобы НЕ показывать rule-based под видом AI). */
-function normalizeAiDoc(raw: unknown): AiDoc | null {
-  if (!raw || typeof raw !== "object") return null;
-  const o = raw as Record<string, unknown>;
-
-  const dg = (
-    o.diagnosis && typeof o.diagnosis === "object" ? o.diagnosis : {}
-  ) as Record<string, unknown>;
-  const diagnosis = {
-    mainConclusion: toStr(dg.mainConclusion, 400),
-    mainRisk: toStr(dg.mainRisk, 400),
-    profitSafety: toStr(dg.profitSafety, 400),
-  };
-
-  const arr = (v: unknown): Record<string, unknown>[] =>
-    Array.isArray(v)
-      ? v
-          .filter((x) => x && typeof x === "object")
-          .map((x) => x as Record<string, unknown>)
-      : [];
-
-  const moneyBreakdown = arr(o.moneyBreakdown)
-    .slice(0, 10)
-    .map((m) => ({
-      label: toStr(m.label, 60),
-      amount: toNum(m.amount),
-      percent: toNum(m.percent),
-      comment: toStr(m.comment, 240),
-    }))
-    .filter((m) => m.label);
-
-  const profitLeaks = arr(o.profitLeaks)
-    .slice(0, 8)
-    .map((l) => ({
-      title: toStr(l.title, 120),
-      amount: toNum(l.amount),
-      whyItMatters: toStr(l.whyItMatters, 280),
-      action: toStr(l.action, 280),
-      expectedEffect: toStr(l.expectedEffect, 200),
-    }))
-    .filter((l) => l.title || l.action);
-
-  const skuAudit = arr(o.skuAudit)
-    .slice(0, 12)
-    .map((s) => ({
-      sku: toStr(s.sku, 40),
-      name: toStr(s.name, 80),
-      problem: toStr(s.problem, 240),
-      profit: toNum(s.profit),
-      margin: toNum(s.margin),
-      action: toStr(s.action, 240),
-    }))
-    .filter((s) => s.name || s.sku);
-
-  const risks = arr(o.risks)
-    .slice(0, 8)
-    .map((r) => {
-      const lvl = r.level;
-      return {
-        level: (lvl === "low" || lvl === "medium" || lvl === "high"
-          ? lvl
-          : "medium") as AiRiskLevel,
-        title: toStr(r.title, 120),
-        reason: toStr(r.reason, 240),
-        action: toStr(r.action, 240),
-      };
-    })
-    .filter((r) => r.title || r.reason);
-
-  const sevenDayPlan = arr(o.sevenDayPlan)
-    .slice(0, 7)
-    .map((p, i) => ({
-      day: isFinNum(p.day)
-        ? clamp(1, 7, Math.round(p.day as number))
-        : i + 1,
-      task: toStr(p.task, 200),
-      expectedResult: toStr(p.expectedResult, 200),
-    }))
-    .filter((p) => p.task);
-
-  const finalActions = arr(o.finalActions)
-    .slice(0, 3)
-    .map((a) => ({
-      title: toStr(a.title, 120),
-      action: toStr(a.action, 240),
-      expectedEffect: toStr(a.expectedEffect, 200),
-    }))
-    .filter((a) => a.title || a.action);
-
-  const filled =
-    moneyBreakdown.length +
-    profitLeaks.length +
-    skuAudit.length +
-    risks.length +
-    sevenDayPlan.length +
-    finalActions.length;
-  // Нужен главный вывод и хотя бы несколько наполненных секций.
-  if (!diagnosis.mainConclusion || filled < 3) return null;
-
-  return {
-    diagnosis,
-    moneyBreakdown,
-    profitLeaks,
-    skuAudit,
-    risks,
-    sevenDayPlan,
-    finalActions,
-  };
-}
-
-// ---------- dev-only диагностика (в production не логируем) ----------
 
 const AI_DEV = process.env.NODE_ENV !== "production";
 function devLog(msg: string, extra?: unknown): void {
@@ -1034,92 +701,6 @@ function stripCodeFences(s: string): string {
  * Если модель ответила не JSON-ом, а осмысленным текстом — возвращаем
  * почищенный текст; для мусора/слишком короткого ответа возвращаем "".
  */
-function sanitizeFreeText(s: string): string {
-  const t = stripCodeFences(s).replace(/\s+/g, " ").trim().slice(0, 1200);
-  const letters = (t.match(/[A-Za-zА-Яа-яЁё]/g) || []).length;
-  return letters >= 20 ? t : "";
-}
-
-/**
- * Показываем свободный текст модели как AI-аналитику (source: "timeweb_gateway"):
- * числовую структуру берём из локального расчёта, а сам текст — в summary.
- * Технические поля (debug/fallbackReason) клиенту НЕ уходят.
- */
-function buildFromText(d: SanitizedData, text: string): AiResult {
-  const base = buildFallback(d);
-  return {
-    ...base,
-    source: "timeweb_gateway",
-    fallbackReason: undefined,
-    debug: undefined,
-    mainProblem: "",
-    summary: text,
-  };
-}
-
-// ---------- сборка aiDoc из «нестрогих» успешных ответов Gateway ----------
-
-/** moneyBreakdown из РЕАЛЬНЫХ чисел расчёта (ничего не выдумываем). */
-function moneyBreakdownFromData(d: SanitizedData): AiDoc["moneyBreakdown"] {
-  const r = d.revenue;
-  const pct = (v: number) => (r > 0 ? Math.round((v / r) * 1000) / 10 : 0);
-  return [
-    { label: "Себестоимость", amount: d.cost, percent: pct(d.cost), comment: "" },
-    { label: "Комиссии", amount: d.commission, percent: pct(d.commission), comment: "" },
-    { label: "Логистика", amount: d.logistics, percent: pct(d.logistics), comment: "" },
-    { label: "Реклама", amount: d.ads, percent: pct(d.ads), comment: "" },
-    { label: "Налог", amount: d.tax, percent: pct(d.tax), comment: "" },
-  ].filter((m) => m.amount > 0);
-}
-
-/**
- * Превращаем ЛЮБОЙ осмысленный успешный ответ Gateway, который не лёг строго в
- * схему aiDoc (старая схема {summary,pages} / legacy / свободный текст), в валидный
- * aiDoc — чтобы фронт показал это как настоящий AI-разбор, а не маскировал под
- * «Базовую аналитику» (фронт рендерит реальный AI только при наличии aiDoc).
- * Тексты — от модели; числа moneyBreakdown — из реального расчёта. Если контента
- * собрать не удалось (нет главного вывода или все суммы нулевые) → null.
- */
-function looseAiDoc(
-  d: SanitizedData,
-  c: {
-    mainConclusion: string;
-    mainRisk?: string;
-    profitSafety?: string;
-    profitLeaks?: AiDoc["profitLeaks"];
-    risks?: AiDoc["risks"];
-    finalActions?: AiDoc["finalActions"];
-    sevenDayPlan?: AiDoc["sevenDayPlan"];
-    skuAudit?: AiDoc["skuAudit"];
-  }
-): AiDoc | null {
-  const mainConclusion = c.mainConclusion.trim().slice(0, 400);
-  if (!mainConclusion) return null;
-  const doc: AiDoc = {
-    diagnosis: {
-      mainConclusion,
-      mainRisk: (c.mainRisk ?? "").trim().slice(0, 400),
-      profitSafety: (c.profitSafety ?? "").trim().slice(0, 400),
-    },
-    moneyBreakdown: moneyBreakdownFromData(d),
-    profitLeaks: (c.profitLeaks ?? []).slice(0, 8),
-    skuAudit: (c.skuAudit ?? []).slice(0, 12),
-    risks: (c.risks ?? []).slice(0, 8),
-    sevenDayPlan: (c.sevenDayPlan ?? []).slice(0, 7),
-    finalActions: (c.finalActions ?? []).slice(0, 3),
-  };
-  const filled =
-    doc.moneyBreakdown.length +
-    doc.profitLeaks.length +
-    doc.skuAudit.length +
-    doc.risks.length +
-    doc.sevenDayPlan.length +
-    doc.finalActions.length;
-  return filled > 0 ? doc : null;
-}
-
-// ---------- строим промпт ----------
-
 function compareDirection(current: number | null, previous: number | null) {
   if (current === null || previous === null) return undefined;
   if (current > previous) return "выше";
@@ -1128,116 +709,110 @@ function compareDirection(current: number | null, previous: number | null) {
 
 function buildPrompt(d: SanitizedData) {
   const productRefs = aiProductReferences(d.products);
-  // Точная схема ответа = контракт aiDoc (готовые данные 7 страниц).
-  const schema = {
-    diagnosis: {
-      mainConclusion:
-        "1–2 предложения: главный вывод по прибыли с конкретными цифрами",
-      mainRisk: "главный риск для прибыли, с конкретной цифрой",
-      profitSafety:
-        "запас прочности прибыли: насколько устойчива, с цифрой или долей",
-    },
-    moneyBreakdown: [
-      {
-        label: "Комиссия",
-        amount: 0,
-        percent: 0,
-        comment: "что не так с этой статьёй и что проверить",
-      },
-    ],
-    profitLeaks: [
-      {
-        title: "где теряется прибыль",
-        amount: 0,
-        whyItMatters: "почему это бьёт по прибыли",
-        action: "что конкретно сделать",
-        expectedEffect: "ожидаемый эффект",
-      },
-    ],
-    skuAudit: [
-      {
-        sku: "точный ref из списка товаров",
-        name: "тот же ref из списка товаров",
-        problem: "проблема товара",
-        action: "что сделать с этим товаром",
-      },
-    ],
-    risks: [
-      {
-        level: "low|medium|high",
-        title: "название риска",
-        reason: "почему это риск, с цифрой",
-        action: "что сделать",
-      },
-    ],
-    sevenDayPlan: [
-      { day: 1, task: "конкретная задача на день", expectedResult: "ожидаемый результат" },
-    ],
-    finalActions: [
-      {
-        title: "приоритетное действие",
-        action: "что именно сделать",
-        expectedEffect: "ожидаемый эффект",
-      },
-    ],
-  };
-
-  // Базовый промпт — дословно по ТЗ; ниже добавлены требования к формату JSON.
-  const system = [
-    "Ты финансовый аналитик для продавцов Ozon/WB.",
-    "Анализируй только переданные данные. Не выдумывай цифры.",
-    "Не давай общие советы типа «увеличьте продажи» или «поднимите цену».",
-    "Давай конкретные действия: какие расходы проверить, какие товары требуют внимания, где теряется маржа, что сделать в первую очередь.",
-    "Пиши по-русски. Ответ строго JSON.",
-    "",
-    "Требования к ответу:",
-    "— Каждый вывод и риск привязывай к конкретной цифре (сумма в ₽ и/или доля % от выручки) из переданных данных.",
-    "— moneyBreakdown: основные статьи расходов с суммой, долей % от выручки и коротким комментарием.",
-    "— skuAudit: скопируй один и тот же ref товара без изменений в sku и name. Используй только товары из списка. Если товаров нет, верни пустой массив skuAudit.",
-    "— По status: loss — товар убыточный, low_margin — неотрицательная маржа ниже 10%, other — нет выделенного признака, unknown — недостаточно данных. Назови приоритеты, не придумывай суммы и проценты по товарам.",
-    "— Если передано сравнение расчётов, опиши только направления изменения. Порядок от нового к старому. Длительность и даты расчётов модель не знает, темпы за одинаковые периоды не предполагай.",
-    "— sevenDayPlan: ровно 7 пунктов (день 1..7). finalActions: ровно 3 приоритетных действия.",
-    "— Никакого markdown, никаких пояснений вне JSON. Верни ровно один JSON-объект по схеме ниже.",
-    "",
-    "Схема ответа (строго такой JSON, без markdown):",
-    JSON.stringify(schema),
-  ].join("\n");
-
-  const userData: Record<string, unknown> = {
-    маркетплейс: d.marketplace,
-    выручка: d.revenue,
-    чистая_прибыль: d.netProfit || d.profit,
-    маржа_процент: d.margin,
-    комиссия: d.commission,
+  const expenses = {
+    себестоимость: d.cost,
+    комиссииМаркетплейса: d.commission,
     логистика: d.logistics,
     реклама: d.ads,
     хранение: d.storage,
-    себестоимость: d.cost,
     налог: d.tax,
-    прочие_расходы: d.other_expenses,
+    прочее: d.other_expenses,
+    расходыOzonПоУПД: d.updServicesTotal,
+    агентскоеВознаграждениеПоУПД: d.updCommissionTotal,
+    упаковка: d.packaging,
+    доставкаДоСклада: d.delivery,
   };
-  if (d.updServicesTotal > 0) userData.услуги_озон_упд = d.updServicesTotal;
-  if (d.updCommissionTotal > 0)
-    userData.агентское_вознаграждение_упд = d.updCommissionTotal;
-  if (d.packaging > 0) userData.упаковка = d.packaging;
-  if (d.delivery > 0) userData.доставка_до_склада = d.delivery;
-  if (d.productsWithoutCost > 0)
-    userData.товаров_без_себестоимости = d.productsWithoutCost;
-  if (productRefs.externalRows.length > 0) userData.товары_топ15 = productRefs.externalRows;
   const [current, previous] = d.recentCalcs;
-  if (current && previous && current.marketplace !== "unknown" && current.marketplace === previous.marketplace) {
-    const comparison = {
+  const comparison = current && previous && current.marketplace !== "unknown" &&
+    current.marketplace === previous.marketplace ? {
       выручка: compareDirection(current.revenue, previous.revenue),
       прибыль: compareDirection(current.profit, previous.profit),
       маржа: compareDirection(current.margin, previous.margin),
-    };
-    if (Object.values(comparison).some((direction) => direction !== undefined)) {
-      userData.сравнение_расчётов = comparison;
-    }
+    } : undefined;
+  const system = [
+    "Расставь приоритеты проверки расходов и товаров по диапазонам долей выручки.",
+    "Учитывай направления изменений и отмечай убыточные товары первыми. Для unknown не делай вывод о прибыльности.",
+    priorityResponse,
+  ].join("\n");
+  const user = JSON.stringify({
+    маркетплейс: d.marketplace,
+    результат: financialBands(d.hasProfit ? d.profit : null, d.hasMargin ? d.margin : null, d.revenue),
+    расходы: expenseBands(expenses, d.revenue),
+    естьТоварыБезСебестоимости: d.productsWithoutCost > 0,
+    товары_топ15: productRefs.externalRows,
+    сравнение_расчётов: comparison,
+  });
+  return { system, user, expenses, productRefs, comparison };
+}
+
+function groundedAnalysis(raw: unknown, d: SanitizedData, prompt: ReturnType<typeof buildPrompt>): AiDoc | null {
+  const priorities = readPriorities(raw);
+  if (!priorities) return null;
+  const orderedExpenses = Object.entries(prompt.expenses).sort((a, b) => b[1] - a[1]);
+  const facts = new Map(orderedExpenses.filter(([, amount]) => amount !== 0).map(([id, amount]) => {
+    const [label, action] = expenseGuidance[id as keyof typeof expenseGuidance];
+    const share = d.revenue > 0 ? amount / d.revenue * 100 : null;
+    const percent = share !== null && Number.isFinite(share) ? share : null;
+    return [id, { label, amount, percent, action }] as const;
+  }));
+  const selected = selectKnown(priorities.expensePriorities, facts, 5);
+  const products = new Map<string, AiDoc["skuAudit"][number]>();
+  const refs = [...prompt.productRefs.externalRows].sort((a, b) => Number(b.status === "loss") - Number(a.status === "loss"));
+  for (const { ref, status } of refs) {
+    const row = prompt.productRefs.get(ref);
+    if (!row) continue;
+    const [problem, action] = productGuidance[status as keyof typeof productGuidance];
+    products.set(ref, {
+      sku: row.sku ?? "", name: row.name || row.sku || "Товар без названия",
+      profit: row.profit ?? null, margin: row.margin ?? null, problem, action,
+    });
   }
 
-  const user = JSON.stringify(userData);
-  return { system, user, productRefs };
+  const fmt = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+  const result = d.hasProfit ? `Чистый результат ${fmt.format(d.profit)} ₽` : "Чистый результат не указан";
+  const revenue = d.hasRevenue ? `выручка ${fmt.format(d.revenue)} ₽` : "выручка не указана";
+  const margin = d.hasMargin && d.revenue > 0 ? `, маржа ${fmt.format(d.margin)}%` : "";
+  const changes = prompt.comparison && Object.entries(prompt.comparison)
+    .filter(([, direction]) => direction !== undefined)
+    .map(([field, direction]) => `${field}: ${direction}`).join(", ");
+  const skuAudit = selectKnown(priorities.productPriorities, products, 12);
+  const expectedEffect = "Уточнить состав и корректность исходных данных.";
+  const finalActions: AiDoc["finalActions"] = selected.slice(0, 3).map(({ label, action }) => ({ title: label, action, expectedEffect }));
+  if (finalActions.length < 3 && skuAudit.length > 0) {
+    finalActions.push({ title: "Товарные расходы", action: skuAudit[0].action, expectedEffect });
+  }
+  if (finalActions.length === 0) {
+    finalActions.push({ title: "Полнота расчёта", action: "Сверьте исходные показатели с отчётом маркетплейса.", expectedEffect });
+  }
+  const mainRisk = d.hasProfit && d.profit < 0 ? "За расчётный период получен убыток." :
+    selected[0] ? `Первый приоритет проверки — ${selected[0].label}.` : "Сверьте полноту исходных показателей.";
+  return {
+    diagnosis: {
+      mainConclusion: `${result}, ${revenue}${margin}.`,
+      mainRisk,
+      profitSafety: changes ? `Изменения относительно предыдущего расчёта: ${changes}.` : "",
+    },
+    moneyBreakdown: [...facts.values()].map(({ label, amount, percent, action }) => ({
+      label, amount, percent, comment: action,
+    })),
+    profitLeaks: selected.filter(({ amount }) => amount > 0).map(({ label, amount, action }) => ({
+      title: label, amount, whyItMatters: "Статья учтена в исходном расчёте.", action, expectedEffect,
+    })),
+    skuAudit,
+    risks: d.hasProfit && d.profit < 0 ? [{
+      level: "high", title: "Убыток", reason: result, action: finalActions[0].action,
+    }] : [],
+    sevenDayPlan: [
+      ...finalActions.map(({ action }) => action),
+      "Сверьте товарные расходы и себестоимость с документами.",
+      "Проверьте возвраты и корректировки в отчёте маркетплейса.",
+      "Сопоставьте расчёт с предыдущим сопоставимым периодом.",
+      "Зафиксируйте расхождения и повторите расчёт после их устранения.",
+      "Отметьте задачи, которые требуют дополнительной проверки.",
+      "Проверьте полноту итоговых данных.",
+    ].slice(0, 7).map((task, i) => ({ day: i + 1, task, expectedResult: "" })),
+    finalActions,
+  };
 }
 
 // ============================================================================
@@ -1323,7 +898,8 @@ export async function POST(req: NextRequest) {
   }
 
   // ── 5. Вызываем Timeweb AI Gateway (OpenAI-совместимый /chat/completions) ──
-  const { system, user, productRefs } = buildPrompt(data);
+  const prompt = buildPrompt(data);
+  const { system, user } = prompt;
   // Безопасная диагностика конфигурации Gateway (без значения ключа/URL):
   // видно, заданы ли env, какая модель и есть ли ключ — частые причины fallback.
   aiLog("gateway config", {
@@ -1446,34 +1022,10 @@ export async function POST(req: NextRequest) {
       parsed = null;
     }
   }
-  // ПРИОРИТЕТНЫЙ контракт (aiDoc): готовые данные 7 страниц от модели. Разбор и
-  // тексты — от AI; рендерит их фронт как «книжку». healthScore/legacy-поля
-  // остаются от детерминированного расчёта (для совместимости старого кокпита).
-  const normalizedAiDoc = normalizeAiDoc(parsed);
-  if (normalizedAiDoc) {
-    const aiDoc = productRefs.restoreTextFields(normalizedAiDoc);
-    aiDoc.skuAudit = normalizedAiDoc.skuAudit.flatMap((row) => {
-      const product = productRefs.get(row.sku, row.name);
-      if (!product) return [];
-      return [{
-        ...productRefs.restoreTextFields(row),
-        name: product.name || product.sku || "Товар без названия",
-        sku: product.sku || "",
-        profit: product.profit ?? 0,
-        margin: product.margin ?? 0,
-      }];
-    });
-    devLog("parse success: aiDoc", {
-      money: aiDoc.moneyBreakdown.length,
-      leaks: aiDoc.profitLeaks.length,
-      sku: aiDoc.skuAudit.length,
-      risks: aiDoc.risks.length,
-      plan: aiDoc.sevenDayPlan.length,
-      actions: aiDoc.finalActions.length,
-      lengthLimitReached: finishReason === "length",
-    });
+  const aiDoc = groundedAnalysis(parsed, data, prompt);
+  if (aiDoc) {
     const base = buildFallback(data);
-    aiLog("final source", { source: "timeweb_gateway", reason: "aiDoc" });
+    aiLog("final source", { source: "timeweb_gateway", reason: "grounded_aiDoc" });
     await finishAiRequest(auth, admission.token);
     return NextResponse.json({
       ok: true,
@@ -1481,116 +1033,15 @@ export async function POST(req: NextRequest) {
       source: "timeweb_gateway" as const,
       fallbackReason: undefined,
       debug: undefined,
-      summary: aiDoc.diagnosis.mainConclusion || base.summary,
-      mainProblem: aiDoc.diagnosis.mainRisk || base.mainProblem,
+      summary: aiDoc.diagnosis.mainConclusion,
+      recommendedActions: aiDoc.finalActions.map(({ action, expectedEffect, title }, index) => ({
+        action, expectedEffect, why: title, priority: index + 1,
+      })),
+      mainProblem: aiDoc.diagnosis.mainRisk,
       aiDoc,
     });
   }
 
-  // Прежний формат { summary, pages } → структурированная книжка (на случай,
-  // если модель вернула старую схему). Числа — детерминированные.
-  const normalizedAnalysis = normalizeAnalysisDoc(parsed);
-  const analysis = normalizedAnalysis && productRefs.restoreTextFields(normalizedAnalysis);
-  if (analysis) {
-    devLog("parse success: analysis", {
-      pages: analysis.pages.length,
-      lengthLimitReached: finishReason === "length",
-    });
-    const base = buildFallback(data);
-    // Собираем aiDoc из старой схемы — иначе фронт (рендерит реальный AI только
-    // по aiDoc) замаскирует рабочий ответ Gateway под «Базовую аналитику».
-    const aLeaks: AiDoc["profitLeaks"] = [];
-    const aRisks: AiDoc["risks"] = [];
-    analysis.pages.forEach((pg) => {
-      pg.actions.forEach((a) => {
-        if (a) aLeaks.push({ title: a.slice(0, 120), amount: 0, whyItMatters: "", action: a.slice(0, 280), expectedEffect: "" });
-      });
-      pg.risks.forEach((rk) => {
-        if (rk) aRisks.push({ level: "medium", title: rk.slice(0, 120), reason: "", action: "" });
-      });
-    });
-    const aActions: AiDoc["finalActions"] = analysis.summary.mainAction
-      ? [{ title: "Что сделать в первую очередь", action: analysis.summary.mainAction.slice(0, 240), expectedEffect: "" }]
-      : [];
-    const aiDocFromAnalysis = looseAiDoc(data, {
-      mainConclusion: analysis.summary.mainConclusion || analysis.pages[0]?.lines[0] || "",
-      mainRisk: analysis.summary.mainProblem,
-      profitLeaks: aLeaks,
-      risks: aRisks,
-      finalActions: aActions,
-    });
-    aiLog("final source", {
-      source: "timeweb_gateway",
-      reason: aiDocFromAnalysis ? "analysis->aiDoc" : "analysis_no_content",
-    });
-    await finishAiRequest(auth, admission.token);
-    return NextResponse.json({
-      ok: true,
-      ...base,
-      source: "timeweb_gateway" as const,
-      fallbackReason: undefined,
-      debug: undefined,
-      summary: analysis.summary.mainConclusion || base.summary,
-      mainProblem: analysis.summary.mainProblem || base.mainProblem,
-      analysis,
-      ...(aiDocFromAnalysis ? { aiDoc: aiDocFromAnalysis } : {}),
-    });
-  }
-
-  // Старый строгий формат (на случай, если модель вернула прежнюю схему).
-  const normalizedResult = normalizeAiResult(parsed);
-  if (normalizedResult) {
-    const result = productRefs.restoreTextFields(normalizedResult);
-    result.productRisks = normalizedResult.productRisks.flatMap((risk) => {
-      const product = productRefs.get(risk.sku, risk.name);
-      if (!product) return [];
-      return [{
-        ...productRefs.restoreTextFields(risk),
-        name: product.name || product.sku || "Товар без названия",
-        sku: product.sku,
-      }];
-    });
-    devLog("parse success: legacy schema");
-    // Привязываем aiDoc, чтобы фронт показал это как настоящий AI, а не fallback.
-    const aiDocFromLegacy = looseAiDoc(data, {
-      mainConclusion: result.summary || result.mainProblem,
-      mainRisk: result.mainProblem,
-    });
-    aiLog("final source", {
-      source: "timeweb_gateway",
-      reason: aiDocFromLegacy ? "legacy->aiDoc" : "legacy_no_content",
-    });
-    await finishAiRequest(auth, admission.token);
-    return NextResponse.json({
-      ok: true,
-      ...result,
-      ...(aiDocFromLegacy ? { aiDoc: aiDocFromLegacy } : {}),
-    });
-  }
-
-  // 2) Не JSON, но осмысленный текст — это НЕ ошибка: показываем как AI-аналитику.
-  const freeText = productRefs.restoreText(sanitizeFreeText(content));
-  if (freeText) {
-    devWarn("модель вернула текст вместо JSON — показываем как AI-аналитику");
-    const fromText = buildFromText(data, freeText);
-    // Привязываем aiDoc (текст модели + реальные числа), чтобы фронт показал это
-    // как настоящий AI-разбор, а не «Базовую аналитику».
-    const aiDocFromFree = looseAiDoc(data, { mainConclusion: freeText });
-    aiLog("final source", {
-      source: "timeweb_gateway",
-      reason: aiDocFromFree ? "freeText->aiDoc" : "freeText_no_content",
-    });
-    await finishAiRequest(auth, admission.token);
-    return NextResponse.json({
-      ok: true,
-      ...fromText,
-      ...(aiDocFromFree ? { aiDoc: aiDocFromFree } : {}),
-    });
-  }
-
-  // 3) Пусто/мусор — аккуратный fallback. Подробная диагностика — ТОЛЬКО в логах
-  //    сервера (никаких секретов: ключ не логируем). finish_reason="length"
-  //    означает, что лимит токенов мал — модель не успела отдать ответ.
   devError("невалидный ответ модели", {
     model: MODEL,
     maxTokens: MAX_TOKENS,
