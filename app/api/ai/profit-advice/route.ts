@@ -1,3 +1,5 @@
+import { expenseBands, expenseGuidance, financialBands, priorityResponse, productGuidance, readPriorities, selectKnown } from "../_lib/financial-priorities";
+import { aiMarketplace, aiProductReferences } from "../_lib/product-references";
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
 
@@ -17,8 +19,8 @@ export const dynamic = "force-dynamic";
 // БЕЗОПАСНОСТЬ:
 //   • TIMEWEB_AI_GATEWAY_KEY — серверный секрет, без NEXT_PUBLIC, в логи не пишем.
 //   • auth + активный тариф unlimited (449₽) проверяются ДО любого вызова Gateway.
-//   • в модель уходят ТОЛЬКО числовые агрегаты и короткие строки товаров —
-//     никаких e-mail, токенов, PII, сырых XLSX/PDF/отчётов.
+//   • в модель уходят числовые агрегаты, проверенный контекст и временные
+//     ссылки на товары. Соответствие названию и SKU хранится в запросе M-PROF.
 // ============================================================================
 
 // OpenAI-совместимый endpoint Timeweb AI Gateway (env Timeweb App Platform).
@@ -38,7 +40,7 @@ const MAX_TOKENS = (() => {
 const GATEWAY_TIMEOUT_MS = 45_000;
 
 // ---------- production-safe лог (без секретов) ----------
-// Пишем только статусы/флаги/имя модели/длины/причины/userId. НИКОГДА —
+// Пишем только статусы, флаги, имя модели, длины и причины. НИКОГДА —
 // ключ/токен, тело отчёта, текст ответа модели, PII.
 function aiLog(
   event: string,
@@ -92,7 +94,6 @@ type AnalyzeInput = {
   marketplace?: string;
   /** Схема доставки, определённая фронтом. Любое иное значение → "unknown". */
   fulfillmentMode?: string;
-  period?: string;
   productsWithoutCost?: number;
   products?: unknown[];
 };
@@ -101,6 +102,9 @@ type SanitizedData = {
   revenue: number;
   profit: number;
   margin: number;
+  hasRevenue: boolean;
+  hasProfit: boolean;
+  hasMargin: boolean;
   commission: number;
   logistics: number;
   updServices: number;
@@ -112,7 +116,6 @@ type SanitizedData = {
   other: number;
   marketplace: string;
   fulfillmentMode: FulfillmentMode;
-  period: string;
   productsWithoutCost: number;
   products: ProductRow[];
 };
@@ -171,11 +174,9 @@ function stripCodeFences(s: string): string {
 
 /** Принимаем ТОЛЬКО нужные бизнес-метрики; ничего лишнего в модель не уходит. */
 function sanitize(input: AnalyzeInput): SanitizedData {
-  // Optional portions of the original saved-column aggregates, not additional
-  // expenses. Partition after the existing whole-ruble rounding so the model's
-  // category total stays identical, including fractional and signed amounts.
-  const updServices = Math.round(num(input.updServices));
-  const updAgentFee = Math.round(num(input.updAgentFee));
+  // The UPD categories are portions of the original saved columns.
+  const updServices = num(input.updServices);
+  const updAgentFee = num(input.updAgentFee);
   const products: ProductRow[] = Array.isArray(input.products)
     ? input.products
         .slice(0, 12)
@@ -187,11 +188,11 @@ function sanitize(input: AnalyzeInput): SanitizedData {
             sku: str(o.sku, 40) || undefined,
             profit:
               typeof o.profit === "number" && Number.isFinite(o.profit)
-                ? Math.round(o.profit)
+                ? o.profit
                 : undefined,
             margin:
               typeof o.margin === "number" && Number.isFinite(o.margin)
-                ? Math.round(o.margin * 10) / 10
+                ? o.margin
                 : undefined,
           };
           return row.name || row.sku ? row : null;
@@ -200,21 +201,23 @@ function sanitize(input: AnalyzeInput): SanitizedData {
     : [];
 
   return {
-    revenue: Math.round(num(input.revenue)),
-    profit: Math.round(num(input.profit)),
-    margin: Math.round(num(input.margin) * 10) / 10,
-    commission: Math.round(num(input.commission)) - updServices,
-    logistics: Math.round(num(input.logistics)) - updAgentFee,
+    revenue: num(input.revenue),
+    hasRevenue: typeof input.revenue === "number" && Number.isFinite(input.revenue),
+    profit: num(input.profit),
+    hasProfit: typeof input.profit === "number" && Number.isFinite(input.profit),
+    margin: num(input.margin),
+    hasMargin: typeof input.margin === "number" && Number.isFinite(input.margin),
+    commission: num(input.commission) - updServices,
+    logistics: num(input.logistics) - updAgentFee,
     updServices,
     updAgentFee,
-    ads: Math.round(num(input.ads)),
-    storage: Math.round(num(input.storage)),
-    cost: Math.round(num(input.cost)),
-    tax: Math.round(num(input.tax)),
-    other: Math.round(num(input.other_expenses)),
-    marketplace: str(input.marketplace, 16) || "—",
+    ads: num(input.ads),
+    storage: num(input.storage),
+    cost: num(input.cost),
+    tax: num(input.tax),
+    other: num(input.other_expenses),
+    marketplace: aiMarketplace(input.marketplace),
     fulfillmentMode: coerceFulfillment(input.fulfillmentMode),
-    period: str(input.period, 40),
     productsWithoutCost: Math.round(num(input.productsWithoutCost)),
     products,
   };
@@ -222,155 +225,94 @@ function sanitize(input: AnalyzeInput): SanitizedData {
 
 // ---------- промпт ----------
 
-function buildPrompt(d: SanitizedData): { system: string; user: string } {
-  const r = d.revenue;
-  const pct = (v: number) => (r > 0 ? Math.round((v / r) * 1000) / 10 : 0);
-  const hasUpd = d.updServices !== 0 || d.updAgentFee !== 0;
-
+function buildPrompt(d: SanitizedData) {
+  const productRefs = aiProductReferences(d.products);
+  const expenses = {
+    себестоимость: d.cost,
+    комиссииМаркетплейса: d.commission,
+    логистика: d.logistics,
+    расходыOzonПоУПД: d.updServices,
+    агентскоеВознаграждениеПоУПД: d.updAgentFee,
+    реклама: d.ads,
+    хранение: d.storage,
+    налог: d.tax,
+    прочее: d.other,
+  };
   const system = [
-    "Ты — помощник по прибыли для обычного продавца на Ozon и Wildberries.",
-    "Тебе дают реальные цифры магазина за период (в рублях) и, если есть, список товаров с прибылью и маржой.",
-    "Разбери эти цифры и объясни простыми словами, на чём теряются деньги и что с этим делать.",
-    "",
-    "КАК ПИСАТЬ (это важнее всего) — по-человечески, как будто объясняешь знакомому, который только начал торговать:",
-    "- Простые короткие фразы на русском. Без сложных и иностранных терминов.",
-    "- ЗАПРЕЩЕНО писать слова: «COGS», «unit-экономика», «юнит-экономика», «фулфилмент», «буфер», а также «оптимизация» без конкретного действия и размытые фразы вроде «повысить эффективность» или «проработать процессы».",
-    "- Если без какого-то термина совсем никак — тут же объясни его обычными словами в той же фразе.",
-    "- Не давай абстрактных советов. Всегда говори конкретно, ЧТО проверить или сделать. Примеры нужного стиля:",
-    "    • «себестоимость слишком высокая — проверь закупочную цену у поставщика»",
-    "    • «комиссия маркетплейса забирает много прибыли»",
-    "    • «логистика дорогая — проверь упаковку, габариты и схему доставки»",
-    "    • «сначала проверь товары с самой низкой маржой»",
-    "    • «если снизить себестоимость на 3–5%, прибыль вырастет примерно на …»",
-    "",
-    "ЧТО РАЗОБРАТЬ:",
-    "- Опирайся ТОЛЬКО на присланные числа. Ничего не выдумывай.",
-    "- Найди, что именно съедает прибыль: назови конкретную статью расходов, её долю от выручки и почему это плохо — простыми словами.",
-    "- Скажи, что проверить в первую очередь и что реально добавит чистой прибыли.",
-    "- Если есть данные по товарам — укажи, какие товары требуют внимания и что конкретно с ними сделать.",
-    "- Для каждого совета по возможности укажи ожидаемый эффект в рублях или процентах (прикинь по присланным цифрам).",
-    "- Пиши тезисно: это маленькие карточки в интерфейсе, а не длинный отчёт. Короткие фразы, не абзацы.",
-    "",
-    "СХЕМА ДОСТАВКИ (FBO / FBS / realFBS) — пользователь ВРУЧНУЮ выбрал её, значение в поле «схемаДоставки». Учитывай его и НЕ выдумывай схему:",
-    "- fbo: товар лежит и отгружается со склада маркетплейса. Советы по логистике — про хранение на складе маркетплейса, стоимость поставки на склад и тарифы склада.",
-    "- fbs: товар лежит на складе продавца, а доставку по стране выполняет маркетплейс. Советы — про упаковку, габариты, сборку и обработку заказов и доставку до склада/сортировки маркетплейса.",
-    "- realfbs (realFBS): товар лежит у продавца И доставку покупателю выполняет сам продавец (свои курьеры/службы, без логистики маркетплейса). Советы — про собственную доставку, стоимость курьеров/служб, сроки и зоны доставки, упаковку и обработку заказов.",
-    "- mixed: используются несколько схем сразу. Прямо напиши, что схема смешанная, и что советы по логистике надо проверять отдельно по каждой схеме.",
-    "- unknown: схема не выбрана. НЕ предполагай схему. Если речь заходит о доставке — напиши «схема доставки не указана» и дай нейтральные советы без привязки к конкретной схеме.",
-    "- Схема доставки — это пользовательский контекст. НЕ меняй расчётные показатели (выручку, прибыль, маржу и т.п.) — они уже посчитаны.",
-    ...(hasUpd ? [
-      "- Расходы Ozon по УПД и агентское вознаграждение по УПД — отдельные статьи исторических расчётов, а не обычная комиссия и не логистика.",
-      "- Расходы Ozon по УПД могут включать разные услуги, в том числе логистику, но их состав неизвестен. Не выдумывай детализацию и не называй агентское вознаграждение логистикой.",
-      "- В данных для анализа УПД-суммы уже исключены из обычных комиссии и логистики. Не учитывай их повторно и не пересчитывай готовые прибыль и маржу.",
-    ] : []),
-    "",
-    "Верни СТРОГО валидный JSON по схеме (без markdown, без текста вне JSON):",
-    "{",
-    '  "verdict": "1–3 предложения простыми словами: главный вывод о прибыли",',
-    '  "summary": "1–2 предложения: короткое резюме с ключевыми цифрами",',
-    '  "profitLeaks": [ { "title": "на что уходят деньги (простыми словами)", "why": "почему это съедает прибыль, с цифрами", "action": "что конкретно сделать", "expectedEffect": "что это даст" } ],',
-    '  "skuInsights": [ { "name": "товар или группа товаров", "issue": "в чём проблема простыми словами", "action": "что сделать" } ],',
-    '  "actionPlan": [ { "action": "конкретный шаг простыми словами", "expectedEffect": "что это даст" } ]',
-    "}",
-    "",
-    "Ограничения по количеству: profitLeaks — 2–5 пунктов; actionPlan — 3–7 пунктов (план на ближайшие 7 дней, по приоритету);",
-    "skuInsights — только если есть данные по товарам, иначе пустой массив []. Все строки на русском, простым языком.",
-    "Ограничения по длине (строго — это компактные карточки в UI): verdict — 1–2 коротких предложения (≤220 символов);",
-    "summary — 1 предложение (≤160); title — ≤70; why/issue — ≤200; action — ≤160; expectedEffect — короткая фраза (≤90).",
+    "Помоги продавцу расставить приоритеты проверки расходов и товаров по диапазонам долей выручки.",
+    "Учитывай категории расходов и статус товара. Убыточные товары приоритетны. Для unknown не делай вывод о прибыльности.",
+    priorityResponse,
   ].join("\n");
-
-  const metrics = {
+  const user = JSON.stringify({
     площадка: d.marketplace,
     схемаДоставки: d.fulfillmentMode,
-    период: d.period || "не указан",
-    выручка: d.revenue,
-    чистаяПрибыль: d.profit,
-    маржаПроцент: d.margin,
-    расходы: {
-      себестоимость: { сумма: d.cost, процентОтВыручки: pct(d.cost) },
-      комиссииМаркетплейса: { сумма: d.commission, процентОтВыручки: pct(d.commission) },
-      логистика: { сумма: d.logistics, процентОтВыручки: pct(d.logistics) },
-      ...(hasUpd ? {
-        расходыOzonПоУПД: { сумма: d.updServices, процентОтВыручки: pct(d.updServices) },
-        агентскоеВознаграждениеПоУПД: { сумма: d.updAgentFee, процентОтВыручки: pct(d.updAgentFee) },
-      } : {}),
-      реклама: { сумма: d.ads, процентОтВыручки: pct(d.ads) },
-      хранение: { сумма: d.storage, процентОтВыручки: pct(d.storage) },
-      налог: { сумма: d.tax, процентОтВыручки: pct(d.tax) },
-      прочее: { сумма: d.other, процентОтВыручки: pct(d.other) },
-    },
-    товаровБезСебестоимости: d.productsWithoutCost,
-    товары: d.products,
-  };
-
-  const user = [
-    "Данные магазина за период (рубли). Проанализируй и верни JSON по схеме из инструкции:",
-    JSON.stringify(metrics),
-  ].join("\n");
-
-  return { system, user };
+    результат: financialBands(d.hasProfit ? d.profit : null, d.hasMargin ? d.margin : null, d.revenue),
+    расходы: expenseBands(expenses, d.revenue),
+    естьТоварыБезСебестоимости: d.productsWithoutCost > 0,
+    товары: productRefs.externalRows,
+  });
+  return { system, user, productRefs, expenses };
 }
 
 // ---------- валидация ответа модели ----------
 
-function coerceAiDoc(raw: unknown): AiDoc | null {
-  if (!raw || typeof raw !== "object") return null;
-  const o = raw as Record<string, unknown>;
+const logisticsGuidance: Partial<Record<FulfillmentMode, string>> = {
+  fbo: "Сверьте поставки, складские начисления и доставку по заказам.",
+  fbs: "Проверьте габариты упаковки и начисления за передачу заказов в сортировку.",
+  realfbs: "Сверьте стоимость собственной доставки и расходы на возвраты.",
+  mixed: "Сверьте расходы отдельно по каждой схеме доставки.",
+};
 
-  const verdict = str(o.verdict, 280);
-  const summary = str(o.summary, 200);
+const money = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+const amountText = (value: number) => money.format(value) + " ₽";
 
-  const profitLeaks: ProfitLeak[] = Array.isArray(o.profitLeaks)
-    ? o.profitLeaks
-        .map((x): ProfitLeak | null => {
-          if (!x || typeof x !== "object") return null;
-          const e = x as Record<string, unknown>;
-          const title = str(e.title, 90);
-          if (!title) return null;
-          return {
-            title,
-            why: str(e.why, 240),
-            action: str(e.action, 200),
-            expectedEffect: str(e.expectedEffect, 120),
-          };
-        })
-        .filter((x): x is ProfitLeak => x !== null)
-        .slice(0, 6)
-    : [];
+/** Model output is a selection of known facts. No model-authored prose is rendered. */
+function groundAdvice(raw: unknown, data: SanitizedData, prompt: ReturnType<typeof buildPrompt>): AiDoc | null {
+  const priorities = readPriorities(raw);
+  if (!priorities) return null;
+  const { expensePriorities, productPriorities } = priorities;
 
-  const skuInsights: SkuInsight[] = Array.isArray(o.skuInsights)
-    ? o.skuInsights
-        .map((x): SkuInsight | null => {
-          if (!x || typeof x !== "object") return null;
-          const e = x as Record<string, unknown>;
-          const name = str(e.name, 80);
-          if (!name) return null;
-          return {
-            name,
-            issue: str(e.issue, 220),
-            action: str(e.action, 200),
-          };
-        })
-        .filter((x): x is SkuInsight => x !== null)
-        .slice(0, 12)
-    : [];
+  const expenses = new Map<string, ProfitLeak>();
+  const entries = Object.entries(prompt.expenses).sort((a, b) => b[1] - a[1]);
+  for (const [id, сумма] of entries) {
+    if (сумма <= 0) continue;
+    const [title, guidance] = expenseGuidance[id as keyof typeof expenseGuidance];
+    const share = data.revenue > 0 ? сумма / data.revenue * 100 : null;
+    const shareText = share !== null && Number.isFinite(share) ? ` (${money.format(share)}% выручки)` : "";
+    const action = id === "логистика" ? logisticsGuidance[data.fulfillmentMode] ?? guidance : guidance;
+    expenses.set(id, {
+      title,
+      why: `За текущий расчёт учтено ${amountText(сумма)}${shareText}.`,
+      action,
+      expectedEffect: "Уточнить состав и корректность начислений.",
+    });
+  }
 
-  const actionPlan: ActionItem[] = Array.isArray(o.actionPlan)
-    ? o.actionPlan
-        .map((x): ActionItem | null => {
-          if (!x || typeof x !== "object") return null;
-          const e = x as Record<string, unknown>;
-          const action = str(e.action, 220);
-          if (!action) return null;
-          return { action, expectedEffect: str(e.expectedEffect, 120) };
-        })
-        .filter((x): x is ActionItem => x !== null)
-        .slice(0, 7)
-    : [];
+  const products = new Map<string, SkuInsight>();
+  // The default order puts confirmed losses first if the model supplies no valid refs.
+  const refs = [...prompt.productRefs.externalRows].sort((a, b) => Number(b.status === "loss") - Number(a.status === "loss"));
+  for (const { ref, status } of refs) {
+    const product = prompt.productRefs.get(ref);
+    if (!product) continue;
+    const [issue, action] = productGuidance[status as keyof typeof productGuidance];
+    products.set(ref, { name: product.name || product.sku || "Товар без названия", issue, action });
+  }
 
-  // Осмысленный ответ = есть главный вывод И хотя бы одна утечка или шаг плана.
-  if (!verdict) return null;
-  if (profitLeaks.length === 0 && actionPlan.length === 0) return null;
+  const profitLeaks = selectKnown(expensePriorities, expenses, 5);
+  const skuInsights = selectKnown(productPriorities, products, 12);
+  const actionPlan = profitLeaks.map(({ action, expectedEffect }) => ({ action, expectedEffect }));
+  if (actionPlan.length === 0) {
+    actionPlan.push({
+      action: "Сверьте выручку и состав расходов с отчётом маркетплейса за этот период.",
+      expectedEffect: "Проверить полноту исходных данных расчёта.",
+    });
+  }
+  const verdict = !data.hasProfit ? "Чистый результат не указан." : data.profit < 0 ? "За этот период получен убыток." :
+    data.profit > 0 ? "За этот период получена прибыль." : "За этот период чистый результат равен нулю.";
+  const revenueText = data.hasRevenue ? `Выручка ${amountText(data.revenue)}` : "Выручка не указана";
+  const profitText = data.hasProfit ? `чистый результат ${amountText(data.profit)}` : "чистый результат не указан";
+  const marginText = data.hasMargin && data.revenue > 0 ? `, маржа ${money.format(data.margin)}%` : "";
+  const summary = `${revenueText}, ${profitText}${marginText}.`;
 
   return { verdict, summary, profitLeaks, skuInsights, actionPlan };
 }
@@ -386,52 +328,43 @@ type GatewayErrorCode =
   | "gateway_empty_response"
   | "gateway_unavailable";
 
-const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
-
-// Честное «временно недоступно». errorCode — из белого списка выше; retryable
-// подсказывает фронту, можно ли тихо попробовать ещё раз (временный сбой) или
-// нет (ключ/доступ/постоянная ошибка). Никакого rule-based fallback.
+// Keep retryable=false for older clients that would otherwise send a second request.
 function gatewayError(
   errorCode: GatewayErrorCode,
-  reason: string,
-  retryable: boolean
+  reason: string
 ): NextResponse {
   aiLog("final source", {
     source: "timeweb_gateway_error",
     errorCode,
     reason,
-    retryable,
   });
   return NextResponse.json(
     {
       source: "timeweb_gateway_error",
       errorCode,
-      retryable,
+      retryable: false,
       message: "AI temporarily unavailable",
     },
     { status: 200, headers: noStore }
   );
 }
 
-// ---------- вызов Gateway: одна попытка + безопасный retry ----------
-
-// Результат одной попытки: либо валидный aiDoc, либо причина + признак
-// «временности» (retryable) для решения о повторе.
 type AttemptResult =
   | { ok: true; aiDoc: AiDoc }
-  | { ok: false; errorCode: GatewayErrorCode; reason: string; retryable: boolean };
+  | { ok: false; errorCode: GatewayErrorCode; reason: string };
 
 /** Один вызов Timeweb AI Gateway + разбор/валидация ответа модели. */
 async function attemptGateway(
   key: string,
   data: SanitizedData
 ): Promise<AttemptResult> {
-  const { system, user } = buildPrompt(data);
+  const prompt = buildPrompt(data);
+  const { system, user } = prompt;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), GATEWAY_TIMEOUT_MS);
 
   let upstream: Response;
+  let rawText: string;
   try {
     upstream = await fetch(GATEWAY_URL, {
       method: "POST",
@@ -450,20 +383,19 @@ async function attemptGateway(
           { role: "user", content: user },
         ],
       }),
+      redirect: "error",
       signal: controller.signal,
     });
+    rawText = await upstream.text();
   } catch (e) {
-    clearTimeout(timer);
-    // timeout/abort и сетевые сбои — временные, повторяем.
     const isTimeout = e instanceof Error && e.name === "AbortError";
     aiLog("gateway unreachable", { timeout: isTimeout });
     return isTimeout
-      ? { ok: false, errorCode: "gateway_timeout", reason: "gateway_timeout", retryable: true }
-      : { ok: false, errorCode: "gateway_unavailable", reason: "gateway_unreachable", retryable: true };
+      ? { ok: false, errorCode: "gateway_timeout", reason: "gateway_timeout" }
+      : { ok: false, errorCode: "gateway_unavailable", reason: "gateway_unreachable" };
+  } finally {
+    clearTimeout(timer);
   }
-  clearTimeout(timer);
-
-  const rawText = await upstream.text();
   aiLog("gateway response", {
     status: upstream.status,
     ok: upstream.ok,
@@ -472,99 +404,43 @@ async function attemptGateway(
   });
 
   if (!upstream.ok) {
-    let errType: string | null = null;
-    let errCode: string | null = null;
-    try {
-      const errBody = JSON.parse(rawText) as {
-        error?: { type?: string; code?: string };
-      };
-      errType = errBody?.error?.type ?? null;
-      errCode = errBody?.error?.code ?? null;
-    } catch {
-      /* тело не-JSON — оставляем null */
-    }
-    aiLog("gateway error", {
-      status: upstream.status,
-      type: errType,
-      code: errCode,
-    });
+    aiLog("gateway error", { status: upstream.status });
     const s = upstream.status;
-    // Временные статусы Gateway → повторяем.
     if (s === 429)
-      return { ok: false, errorCode: "gateway_rate_limited", reason: "gateway_http_429", retryable: true };
+      return { ok: false, errorCode: "gateway_rate_limited", reason: "gateway_http_429" };
     if (s === 500 || s === 502 || s === 503 || s === 504)
-      return { ok: false, errorCode: "gateway_http_5xx", reason: `gateway_http_${s}`, retryable: true };
-    // 400/401/403 и прочие — постоянные (запрос/ключ/доступ Timeweb). БЕЗ retry.
-    return { ok: false, errorCode: "gateway_unavailable", reason: `gateway_http_${s}`, retryable: false };
+      return { ok: false, errorCode: "gateway_http_5xx", reason: `gateway_http_${s}` };
+    return { ok: false, errorCode: "gateway_unavailable", reason: `gateway_http_${s}` };
   }
 
   // Разбор конверта ответа Gateway.
   let content = "";
-  let finishReason: string | null = null;
+  let lengthLimitReached = false;
   try {
     const envelope = JSON.parse(rawText) as {
       choices?: { message?: { content?: string }; finish_reason?: string }[];
     };
     content = envelope?.choices?.[0]?.message?.content ?? "";
-    finishReason = envelope?.choices?.[0]?.finish_reason ?? null;
+    lengthLimitReached = envelope?.choices?.[0]?.finish_reason === "length";
   } catch {
-    // 200, но тело не-JSON — считаем временным сбоем, повторяем.
-    return { ok: false, errorCode: "gateway_invalid_json", reason: "envelope_parse_failed", retryable: true };
+    return { ok: false, errorCode: "gateway_invalid_json", reason: "envelope_parse_failed" };
   }
-  aiLog("gateway content", { contentLength: content.length, finishReason });
+  aiLog("gateway content", { contentLength: content.length, lengthLimitReached });
   if (!content.trim())
-    return { ok: false, errorCode: "gateway_empty_response", reason: "empty_content", retryable: true };
+    return { ok: false, errorCode: "gateway_empty_response", reason: "empty_content" };
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(stripCodeFences(content));
   } catch {
-    return { ok: false, errorCode: "gateway_invalid_json", reason: "invalid_json", retryable: true };
+    return { ok: false, errorCode: "gateway_invalid_json", reason: "invalid_json" };
   }
 
-  const aiDoc = coerceAiDoc(parsed);
+  const aiDoc = groundAdvice(parsed, data, prompt);
   if (!aiDoc)
-    return { ok: false, errorCode: "gateway_invalid_json", reason: "invalid_content", retryable: true };
+    return { ok: false, errorCode: "gateway_invalid_json", reason: "invalid_content" };
 
   return { ok: true, aiDoc };
-}
-
-/**
- * Максимум 2 попытки: первая обычная, вторая — после паузы 700–1200 мс.
- * Повтор делаем ТОЛЬКО для временных сбоев (retryable). Ключ/доступ/постоянные
- * ошибки возвращаем сразу. Логи без секретов: attempt N/2, retry reason.
- */
-async function callGatewayWithRetry(
-  key: string,
-  data: SanitizedData
-): Promise<AttemptResult> {
-  const MAX_ATTEMPTS = 2;
-  let last: Extract<AttemptResult, { ok: false }> = {
-    ok: false,
-    errorCode: "gateway_unavailable",
-    reason: "no_attempt",
-    retryable: false,
-  };
-
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    aiLog("attempt", { attempt: `${attempt}/${MAX_ATTEMPTS}` });
-    const res = await attemptGateway(key, data);
-    if (res.ok) {
-      if (attempt > 1) aiLog("retry succeeded", { attempt: `${attempt}/${MAX_ATTEMPTS}` });
-      return res;
-    }
-    last = res;
-    if (!res.retryable) {
-      aiLog("not retryable", { reason: res.reason });
-      break;
-    }
-    if (attempt < MAX_ATTEMPTS) {
-      const delay = 700 + Math.floor(Math.random() * 500); // 700–1200 мс
-      aiLog("retry scheduled", { retryReason: res.errorCode, reason: res.reason, delayMs: delay });
-      await sleep(delay);
-    }
-  }
-  return last;
 }
 
 // ---------- handler ----------
@@ -578,7 +454,6 @@ export async function POST(req: NextRequest) {
     aiLog("final source", { source: "none", reason: "unauthorized_401" });
     return auth.response;
   }
-  aiLog("user id", { userId: auth.userId });
 
   // 2) Активный тариф 449₽ unlimited (нет → 403). Gateway не дёргаем.
   const isUnlimited = await checkUnlimitedPlan(auth);
@@ -594,7 +469,9 @@ export async function POST(req: NextRequest) {
   // 3) Тело запроса (битое → 400).
   let input: AnalyzeInput;
   try {
-    input = (await req.json()) as AnalyzeInput;
+    const body: unknown = await req.json();
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("expected object");
+    input = body as AnalyzeInput;
   } catch {
     aiLog("final source", { source: "none", reason: "bad_request_body_400" });
     return NextResponse.json(
@@ -614,18 +491,13 @@ export async function POST(req: NextRequest) {
     hasKey: !!key,
     maxTokens: MAX_TOKENS,
   });
-  // Постоянные ошибки конфигурации — без retry, честно «недоступно».
-  if (!key) return gatewayError("gateway_unavailable", "missing_api_key", false);
+  if (!key) return gatewayError("gateway_unavailable", "missing_api_key");
   if (/[=\s]/.test(key))
-    return gatewayError("gateway_unavailable", "invalid_key_format", false);
+    return gatewayError("gateway_unavailable", "invalid_key_format");
 
-  // 5) Вызов Timeweb AI Gateway с безопасным retry (макс. 2 попытки): первая
-  //    обычная, вторая — после паузы 700–1200 мс и ТОЛЬКО для временных сбоев
-  //    (network/timeout/429/5xx/пустой ответ/невалидный JSON/невалидный aiDoc).
-  //    Постоянные ошибки (400/401/403/ключ) не повторяем. Без rule-based fallback.
-  const result = await callGatewayWithRetry(key, data);
+  const result = await attemptGateway(key, data);
   if (!result.ok) {
-    return gatewayError(result.errorCode, result.reason, result.retryable);
+    return gatewayError(result.errorCode, result.reason);
   }
 
   aiLog("final source", { source: "timeweb_gateway", reason: "aiDoc" });
