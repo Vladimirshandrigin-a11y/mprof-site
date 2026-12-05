@@ -107,7 +107,7 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
       const { metrics } = await request(route, slug, data);
       assert.ok(Object.keys(metrics.расходы).length > 5);
       const system = sent[0].messages.find(({ role }) => role === "system").content;
-      assert.match(system, /expensePriorities: максимум 5 элементов\./);
+      assert.match(system, /expensePriorities: максимум 5 элементов по убыванию приоритета\./);
       assert.match(system, /productPriorities: максимум 15 элементов\./);
       assert.deepEqual(sent[0].response_format, { type: "json_object" });
     }

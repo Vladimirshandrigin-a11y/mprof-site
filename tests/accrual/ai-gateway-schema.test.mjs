@@ -10,6 +10,23 @@ test("accepts the exact response used by the seeded live QA contract", () => {
   assert.equal(diagnose(JSON.stringify(valid)), null);
 });
 
+test("enforces the expense array boundaries for a nonempty QA fixture", () => {
+  const candidates = ["логистика", "хранение", "реклама", "налог", "себестоимость", "прочее"];
+  const validate = (numberOfItems) => diagnosePriorityResponse(
+    JSON.stringify({ ...valid, expensePriorities: candidates.slice(0, numberOfItems) }),
+    "stop",
+    { ...allowed, expensePriorities: candidates },
+  );
+  assert.equal(validate(1), null);
+  assert.equal(validate(5), null);
+  assert.deepEqual(validate(0), {
+    path: "$.expensePriorities", expected: "1–5 items in this fixture", actual: "array", reason: "fixture_empty",
+  });
+  assert.deepEqual(validate(6), {
+    path: "$.expensePriorities", expected: "1–5 items in this fixture", actual: "array", reason: "too_many_items",
+  });
+});
+
 test("identifies each different rejection without echoing model-controlled data", () => {
   const marker = "RAW_DO_NOT_LOG";
   const cases = [
@@ -20,8 +37,6 @@ test("identifies each different rejection without echoing model-controlled data"
     ["[]", "stop", "$", "wrong_type", "array"],
     [JSON.stringify({ expensePriorities: valid.expensePriorities }), "stop", "$.productPriorities", "required", "missing"],
     [JSON.stringify({ ...valid, productPriorities: { items: valid.productPriorities } }), "stop", "$.productPriorities", "wrong_type", "object"],
-    [JSON.stringify({ ...valid, expensePriorities: [] }), "stop", "$.expensePriorities", "fixture_empty", "array"],
-    [JSON.stringify({ ...valid, expensePriorities: Array(6).fill("логистика") }), "stop", "$.expensePriorities", "too_many_items", "array"],
     [JSON.stringify({ ...valid, productPriorities: [42] }), "stop", "$.productPriorities[0]", "wrong_type", "number"],
     [JSON.stringify({ ...valid, productPriorities: [marker] }), "stop", "$.productPriorities[0]", "unknown_identifier", "string"],
     [JSON.stringify({ ...valid, [marker]: marker }), "stop", "$", "extra_field", "object"],
