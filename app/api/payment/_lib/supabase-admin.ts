@@ -16,12 +16,14 @@
 // ============================================================================
 
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { getSupabaseServerTransport } from "../../_lib/supabase-server-transport";
 
 export function getSupabaseAdmin(): SupabaseClient | null {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const transport = getSupabaseServerTransport();
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !serviceKey) return null;
-  return createClient(url, serviceKey, {
+  if (!transport || !serviceKey) return null;
+  return createClient(transport.url, serviceKey, {
+    global: { fetch: transport.fetch },
     auth: { persistSession: false, autoRefreshToken: false },
   });
 }
