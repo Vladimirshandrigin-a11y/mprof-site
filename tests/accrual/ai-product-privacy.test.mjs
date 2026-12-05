@@ -99,6 +99,20 @@ describe("AI routes minimize outbound product data", { concurrency: false }, () 
     return { metrics, output };
   }
 
+  it("tells both Gateway routes to rank at most five expenses when the input contains more", async () => {
+    const data = { ...input, cost: 4100, commission: 1200, logistics: 700, ads: 500, storage: 300, tax: 600 };
+    document = { expensePriorities: [], productPriorities: [] };
+    for (const [route, slug] of [[analyze, "analyze"], [advice, "profit-advice"]]) {
+      sent = [];
+      const { metrics } = await request(route, slug, data);
+      assert.ok(Object.keys(metrics.расходы).length > 5);
+      const system = sent[0].messages.find(({ role }) => role === "system").content;
+      assert.match(system, /expensePriorities: максимум 5 элементов\./);
+      assert.match(system, /productPriorities: максимум 15 элементов\./);
+      assert.deepEqual(sent[0].response_format, { type: "json_object" });
+    }
+  });
+
   it("profit-advice sends ranges and restores only known references", async () => {
     document = ({ товары: [{ ref }] }) => ({
       expensePriorities: [], productPriorities: [ref, unknownRef],
