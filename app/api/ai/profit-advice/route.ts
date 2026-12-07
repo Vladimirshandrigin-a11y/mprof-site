@@ -379,6 +379,7 @@ const noStore = { "Cache-Control": "no-store" } as const;
 
 // Безопасные коды ошибок Gateway, которые отдаём фронту (без секретов/деталей).
 type GatewayErrorCode =
+  | "gateway_disabled"
   | "gateway_timeout"
   | "gateway_rate_limited"
   | "gateway_http_5xx"
@@ -615,7 +616,7 @@ export async function POST(req: NextRequest) {
     maxTokens: MAX_TOKENS,
   });
   // Постоянные ошибки конфигурации — без retry, честно «недоступно».
-  if (!key) return gatewayError("gateway_unavailable", "missing_api_key", false);
+  if (!key) return gatewayError("gateway_disabled", "missing_api_key", false);
   if (/[=\s]/.test(key))
     return gatewayError("gateway_unavailable", "invalid_key_format", false);
 

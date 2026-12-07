@@ -89,7 +89,7 @@ type Props = {
   onFulfillmentManualChange?: (mode: FulfillmentMode) => void;
 };
 
-type Status = "idle" | "loading" | "ready" | "error";
+type Status = "idle" | "loading" | "ready" | "error" | "disabled" | "restricted";
 
 const SparkIcon = () => (
   <span className="ai-spark" aria-hidden="true">
@@ -172,12 +172,21 @@ export function AiAnalyticsV1({
           signal: controller.signal,
         });
         if (!isCurrent()) return;
+        if (res.status === 403) {
+          setStatus("restricted");
+          return;
+        }
         if (!res.ok) {
           setStatus("error");
           return;
         }
         const json = (await res.json()) as ApiResponse;
         if (!isCurrent()) return;
+
+        if (json.source === "timeweb_gateway_error" && json.errorCode === "gateway_disabled") {
+          setStatus("disabled");
+          return;
+        }
 
         if (json.source === "timeweb_gateway" && isValidDoc(json.aiDoc)) {
           setDoc({
@@ -240,7 +249,7 @@ export function AiAnalyticsV1({
   // ── состояния без реального AI ──────────────────────────────────────────────
   let body: ReactNode;
 
-  if (!hasPremium) {
+  if (!hasPremium || status === "restricted") {
     body = (
       <div className="aiv1-state" role="status">
         <span className="aiv1-lock" aria-hidden="true">
@@ -289,6 +298,13 @@ export function AiAnalyticsV1({
         <span className="aiv1-spinner" aria-hidden="true" />
         <p className="aiv1-state-title">AI анализирует отчёт…</p>
         <p className="aiv1-state-note">Это занимает несколько секунд.</p>
+      </div>
+    );
+  } else if (status === "disabled") {
+    body = (
+      <div className="aiv1-state" role="status" aria-live="polite">
+        <p className="aiv1-state-title">AI-аналитика временно недоступна</p>
+        <p className="aiv1-state-note">Ваши расчёты, история и подписка сохранены.</p>
       </div>
     );
   } else if (status === "error") {
