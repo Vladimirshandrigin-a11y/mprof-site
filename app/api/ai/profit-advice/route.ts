@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
+import { AI_ANALYTICS_ENABLED } from "../../../ai-release";
 
 // LLM-вызов требует Node-рантайма (серверный ключ, произвольные заголовки).
 export const runtime = "nodejs";
@@ -571,6 +572,12 @@ async function callGatewayWithRetry(
 // ---------- handler ----------
 
 export async function POST(req: NextRequest) {
+  if (!AI_ANALYTICS_ENABLED) {
+    return NextResponse.json(
+      { code: "ai_coming_soon", retryable: false },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
   aiLog("ai route called");
 
   // 1) Аутентификация (нет сессии → 401).

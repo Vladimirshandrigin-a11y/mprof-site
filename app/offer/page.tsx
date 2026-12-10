@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { LegalPage } from "../components/LegalPage";
 import { pageMetadata } from "../seo";
+import { AI_ANALYTICS_ENABLED } from "../ai-release";
 
 export const metadata: Metadata = pageMetadata({
   path: "/offer",
@@ -60,6 +61,14 @@ export default function OfferPage() {
         Стоимость услуг указана в российских рублях. Оплата производится в полном
         объёме на условиях предоплаты.
       </p>
+
+      {!AI_ANALYTICS_ENABLED && (
+        <p>
+          AI-аналитика планируется к отдельному запуску. На время её
+          недоступности новые покупки по указанным тарифам предоставляют
+          описанные выше расчёты.
+        </p>
+      )}
 
       <h2>4. Порядок оплаты и предоставления доступа</h2>
       <p>

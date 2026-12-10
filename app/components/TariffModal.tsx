@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { supabase } from "../app/lib/supabase-cloud";
 import { PAY_MSG } from "./payment-create-result";
 import { createCheckoutController } from "./payment-intent-client";
+import { AI_ANALYTICS_ENABLED, AI_COMING_SOON } from "../ai-release";
 
 export type TariffTier = "single" | "unlimited";
 /** Откуда открыто окно. "api" — расчёт через Ozon API: предлагаем только безлимит. */
@@ -139,6 +140,7 @@ export function TariffModal({ open, tier, context = null, onClose }: Props) {
   // Что будет после оплаты — одинаково для обоих тарифов и режимов окна.
   const afterPayNote = (
     <p className="tm-after">
+      {!AI_ANALYTICS_ENABLED && <>{AI_COMING_SOON}<br /></>}
       После оплаты в ЮKassa вы вернётесь в M‑Prof: тариф включится автоматически,
       как только ЮKassa подтвердит платёж. Статус и срок — в «Личном кабинете»; если
       статус не обновился, обновите страницу. Оплачивая, вы принимаете{" "}
