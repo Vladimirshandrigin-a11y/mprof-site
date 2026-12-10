@@ -17,7 +17,7 @@ export function reportCsv(lines, options = {}) {
   const header = posting ? [...HEAD, "posting_posting_number"] : HEAD;
   const rows = lines.map((line, i) => {
     const fields = [options.duplicate && i === 1 ? 1 : i + 1, ...line];
-    return posting ? [...fields, "test-posting-" + i] : fields;
+    return posting ? [...fields, options.postingNumbers?.[i] ?? "test-posting-" + i] : fields;
   });
   return [header, ...rows].map(row => row.map(quote).join(",")).join("\r\n") + "\r\n";
 }
@@ -29,6 +29,7 @@ export function numberedReportFixture(options = {}) {
   const lines = options.lines ?? REPORT_LINES;
   const posting = options.postingLines ?? [...lines].reverse();
   const calls = [];
+  let listRequests = 0;
   let info429 = options.rateLimitPosting === true;
   let waiting = options.waiting === true;
   function upstream({ url, body, headers }) {
@@ -37,10 +38,12 @@ export function numberedReportFixture(options = {}) {
     calls.push({ p, body, headers, host: target.origin });
     if (p.endsWith("/list")) {
       if (options.listError) return Response.json({}, { status: options.listError });
+      listRequests++;
+      if (listRequests === 3 && options.listAfterExports) return Response.json(options.listAfterExports);
       return Response.json(options.list ?? { reports: [{ number, from, to }] });
     }
     if (p.endsWith("/number/create")) return Response.json({ result: { code: "document-standard" } });
-    if (p.endsWith("/number/posting/create")) return Response.json({ result: { code: "document-posting" } });
+    if (p.endsWith("/number/posting/create")) return Response.json({ result: { code: options.sameExportCode ? "document-standard" : "document-posting" } });
     if (p === "/v1/report/info") {
       const isPosting = body.code === "document-posting";
       if (isPosting && info429) {
@@ -57,14 +60,18 @@ export function numberedReportFixture(options = {}) {
         file: options.fileUrl ?? FILE_HOST + (isPosting ? "/posting" : "/standard"),
         additional_data: Object.entries({
           Number: isPosting && options.mismatchedNumber ? "other-report" : number,
-          StartDate: from, StopDate: to, DocDate: to,
+          StartDate: from, StopDate: to,
+          DocDate: (isPosting ? options.postingIssued : undefined) ?? options.issued ?? to,
           ReceiverInn: "fixture-seller", CurrencySysName: "RUB",
         }).map(([key, value]) => ({ key, value })),
       } });
     }
     if (target.origin === FILE_HOST) {
       const isPosting = p === "/posting";
-      let csv = reportCsv(isPosting ? posting : lines, { posting: isPosting, duplicate: isPosting && options.duplicate });
+      if (isPosting && options.fileStatus) return new Response(null, { status: options.fileStatus });
+      let csv = reportCsv(isPosting ? posting : lines, {
+        posting: isPosting, duplicate: isPosting && options.duplicate, postingNumbers: options.postingNumbers,
+      });
       if (isPosting && options.partialLine) csv = csv.slice(0, -3);
       const length = Buffer.byteLength(csv) + (isPosting && options.invalidLength ? 8 : 0);
       return new Response(csv, { headers: { "content-length": String(length) } });

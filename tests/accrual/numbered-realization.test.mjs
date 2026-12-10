@@ -42,6 +42,63 @@ describe("numbered Ozon realization", () => {
     assert.ok(calls.filter(c => c.host === FILE_HOST).every(c => c.headers === undefined));
   });
 
+  it("rejects a common duplicate when both exports repeat the same posting item", async () => {
+    const lines = [...REPORT_LINES, REPORT_LINES[0]];
+    const { call } = scenario({ lines, postingLines: lines, postingNumbers: ["p1", "p2", "p3", "p1"] });
+    await firstExport(call);
+    assert.deepEqual(await call(), { ok: false, code: "realization_incomplete" });
+  });
+
+  it("reconciles posting detail at SKU granularity without changing amounts", async () => {
+    const [item, ...others] = REPORT_LINES;
+    const postingLines = [
+      [...item.slice(0, 4), 6, 900, 1, 150],
+      [...item.slice(0, 4), 4, 600, 1, 150],
+      ...others,
+    ];
+    const { call } = scenario({ postingLines });
+    await firstExport(call);
+    const result = await call();
+    assert.equal(result.ok, true);
+    assert.equal(result.rows.length, 3);
+    assert.deepEqual(result.rows.map(row => row.delivery_commission.amount), [1500, 900, 100]);
+    assert.deepEqual(result.rows.map(row => row.return_commission.amount), [300, 0, 0]);
+  });
+
+  it("preserves equal sales in different postings", async () => {
+    const line = REPORT_LINES[0];
+    const { call } = scenario({ lines: [line, line], postingNumbers: ["p1", "p2"] });
+    await firstExport(call);
+    const result = await call();
+    assert.equal(result.ok, true);
+    assert.equal(result.rows.length, 2);
+    assert.equal(result.evidence.uniqueSkuCount, 1);
+  });
+
+  it("accepts a single confirmed document number with both exports issued on its correction date", async () => {
+    const { call } = scenario({ number: "21348181", issued: "2026-07-14" });
+    // Both job responses must carry the same issue date.
+    await firstExport(call);
+    const result = await call();
+    assert.equal(result.ok, true);
+    assert.equal(result.evidence.documentNumber, "21348181");
+    assert.equal(result.evidence.issueDate, "2026-07-14");
+  });
+
+  it("rejects a reused export job code before downloading any file", async () => {
+    const { call, calls } = scenario({ sameExportCode: true });
+    assert.deepEqual(await call(), { ok: false, code: "realization_incomplete" });
+    assert.ok(calls.every(call => call.host !== FILE_HOST));
+  });
+
+  it("rejects a correction published after the export jobs were created", async () => {
+    const { call } = scenario({
+      listAfterExports: { reports: [{ number: "new-corrected", from: "2026-06-01", to: "2026-06-30" }] },
+    });
+    await firstExport(call);
+    assert.deepEqual(await call(), { ok: false, code: "realization_incomplete" });
+  });
+
   for (const [title, options] of [
     ["complete transport with a trailing row removed", { postingLines: REPORT_LINES.slice(0, -1) }],
     ["partial line", { partialLine: true }],
@@ -51,6 +108,13 @@ describe("numbered Ozon realization", () => {
     ["empty report when the other export records sales", { postingLines: [] }],
     ["two empty files without an authoritative zero-activity marker", { lines: [] }],
     ["changed document number after an adjustment", { mismatchedNumber: true }],
+    ["different issue dates between export formats", { postingIssued: "2026-07-03" }],
+    ["non-successful report status", { infoStatus: "failed" }],
+    ["report file download errors", { fileStatus: 404 }],
+    ["missing posting identity", { postingNumbers: ["", "p2", "p3"] }],
+    ["sales and returns offset each other", { postingLines: REPORT_LINES.map((r, i) => i ? r : [...r.slice(0, 4), 11, 1501, 3, 301]) }],
+    ["same total with amounts transferred between SKUs", { postingLines: REPORT_LINES.map((r, i) =>
+      r.map((v, j) => j === 5 && i < 2 ? v + (i ? -1 : 1) : v)) }],
     ["different financial amount with the same count", { postingLines: REPORT_LINES.map((r, i) => i ? r : r.map((v, j) => j === 5 ? 1500.01 : v)) }],
     ["wrong download origin", { fileUrl: "https://wrong-origin.invalid/file" }],
   ]) {

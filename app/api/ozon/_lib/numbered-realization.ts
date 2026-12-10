@@ -21,14 +21,24 @@ export type NumberedRealizationError =
   | "realization_incomplete";
 
 type Failure = Extract<RealizationFetchResult, { ok: false }>;
+type NumberedResult = Failure | (Extract<RealizationFetchResult, { ok: true }> & {
+  evidence: {
+    documentNumber: string | null;
+    issueDate: string;
+    versionBasis: "document_number_and_issue_date";
+    detailRowCount: number;
+    uniqueSkuCount: number;
+  };
+});
 type Period = { from: string; to: string };
 type ReportIdentity = Period & { number: string };
+type ExportIdentity = { fingerprint: string; issueDate: string };
 type Job = {
   expiresAt: number;
   nextCheckAt: number;
   exportCodes?: string[];
-  exports?: { identity: string; link: string }[];
-  running?: Promise<RealizationFetchResult>;
+  exports?: { identity: ExportIdentity; link: string }[];
+  running?: Promise<NumberedResult>;
 };
 const jobs = new Map<string, Job>();
 
@@ -58,7 +68,7 @@ function monthPeriod(year: number, month: number): Period {
   if (!from || year < 2000) throw new ReportError("realization_period_unavailable");
   const to = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
   const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Moscow" }).format(Date.now());
-  // Ozon closes a calendar month on the 8th of the following month.
+  // Keep the application's existing close date before looking up the document.
   const closes = new Date(Date.UTC(year, month, 8)).toISOString().slice(0, 10);
   if (today < closes) throw new ReportError("realization_period_unavailable");
   return { from, to };
@@ -112,7 +122,13 @@ function exportMetadata(info: Record<string, unknown>, report: ReportIdentity) {
   const issued = dateKey(metadata.get("DocDate"));
   if (metadata.get("Number") !== report.number || dateKey(metadata.get("StartDate")) !== report.from ||
       dateKey(metadata.get("StopDate")) !== report.to || !issued || issued < report.to) throw bad();
-  return JSON.stringify([issued, string(metadata.get("ReceiverInn")), string(metadata.get("CurrencySysName"))]);
+  // Report number identifies the document. The generated job code identifies
+  // only an export, so the two formats must have distinct job codes.
+  return {
+    fingerprint: JSON.stringify([report.number, report.from, report.to, issued,
+      string(metadata.get("ReceiverInn")), string(metadata.get("CurrencySysName"))]),
+    issueDate: issued,
+  };
 }
 
 async function download(link: unknown, deadline: number): Promise<string> {
@@ -222,6 +238,54 @@ function parseReport(csv: string, posting: boolean): { rows: RealizationRow[]; c
   return { rows, controls: controls.sort() };
 }
 
+// Keep the CSV parser and its normalized rows intact. Its control tuples use
+// integers for quantities and kopecks, with sales and returns kept separate.
+type FinancialControl = [string, number, string, number, number, number, number];
+type Totals = [bigint, bigint, bigint, bigint];
+const ZERO = BigInt(0);
+
+function controlsByProduct(controls: string[]): Map<string, Totals> {
+  const grouped = new Map<string, Totals>();
+  for (const control of controls) {
+    const [offer, sku, barcode, sold, returned, salesAmount, returnsAmount] =
+      JSON.parse(control) as FinancialControl;
+    const key = JSON.stringify([offer, sku, barcode]);
+    const [sq, rq, sa, ra] = grouped.get(key) ?? [ZERO, ZERO, ZERO, ZERO];
+    grouped.set(key, [
+      sq + BigInt(sold), rq + BigInt(returned), sa + BigInt(salesAmount), ra + BigInt(returnsAmount),
+    ]);
+  }
+  return grouped;
+}
+
+function checkPostingIdentities(csv: string, rows: RealizationRow[]): void {
+  const [header, ...records] = csvRecords(csv);
+  const postingColumn = header.indexOf("posting_posting_number");
+  const seen = new Map<string, number>();
+  for (const [index, record] of records.entries()) {
+    const row = rows[index];
+    const key = JSON.stringify([string(record[postingColumn]), row.item?.offer_id, row.item?.sku]);
+    const sale = row.delivery_commission?.quantity ? 1 : 0;
+    const returned = row.return_commission?.quantity ? 2 : 0;
+    const activity = (sale | returned) || 4;
+    const previous = seen.get(key) ?? 0;
+    // This export has no event ID to distinguish repeated activity of the
+    // same kind for this item in the same posting. Treat it as ambiguous.
+    if (previous & activity) throw bad();
+    seen.set(key, previous | activity);
+  }
+}
+
+function compareControls(a: string[], b: string[]): void {
+  const left = controlsByProduct(a);
+  const right = controlsByProduct(b);
+  if (left.size !== right.size) throw bad();
+  for (const [key, expected] of left) {
+    const actual = right.get(key);
+    if (!actual || expected.some((value, i) => value !== actual[i])) throw bad();
+  }
+}
+
 function fail(error: unknown): Failure {
   if (error instanceof ReportError) return { ok: false, code: error.code };
   if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
@@ -235,7 +299,7 @@ function fail(error: unknown): Failure {
 
 export async function fetchNumberedRealization(
   clientId: string, apiKey: string, month: number, year: number, deadlineMs?: number
-): Promise<RealizationFetchResult> {
+): Promise<NumberedResult> {
   try {
     const period = monthPeriod(year, month);
     const deadline = Math.min(deadlineMs ?? Infinity, Date.now() + 25_000);
@@ -254,13 +318,15 @@ export async function fetchNumberedRealization(
     if (job.nextCheckAt > now) throw new ReportError("realization_pending");
 
     const active = job;
-    active.running = (async (): Promise<RealizationFetchResult> => {
+    active.running = (async (): Promise<NumberedResult> => {
       try {
         active.exportCodes ??= [];
         if (active.exportCodes.length < FORMATS.length) {
           for (const format of FORMATS.slice(active.exportCodes.length)) {
             const output = await post(REPORTS + "/" + format.create, { number: report.number }, headers, deadline);
-            active.exportCodes.push(string(object(output.result ?? output).code));
+            const code = string(object(output.result ?? output).code);
+            if (active.exportCodes.includes(code)) throw bad();
+            active.exportCodes.push(code);
           }
           active.nextCheckAt = Date.now() + POLL_INTERVAL_MS;
           return { ok: false, code: "realization_pending" };
@@ -279,19 +345,33 @@ export async function fetchNumberedRealization(
           if (info.status !== "success" || info.error) throw bad();
           active.exports.push({ identity: exportMetadata(info, report), link: string(info.file) });
         }
-        const [standard, posting] = await Promise.all(active.exports.map(async ({ identity, link }, index) => ({
-          identity, ...parseReport(await download(link, deadline), index === 1),
-        })));
-        // The two official representations corroborate each calculation input. An empty pair
-        // has no independent zero-activity marker and must not be read as zero sales.
-        if (standard.identity !== posting.identity || standard.rows.length === 0 ||
-            standard.controls.length !== posting.controls.length ||
-            standard.controls.some((value, i) => value !== posting.controls[i])) throw bad();
+        const [standard, posting] = await Promise.all(active.exports.map(async ({ identity, link }, index) => {
+          const csv = await download(link, deadline);
+          const parsed = parseReport(csv, index === 1);
+          if (index === 1) checkPostingIdentities(csv, parsed.rows);
+          return { identity, ...parsed };
+        }));
+        if (standard.identity.fingerprint !== posting.identity.fingerprint || standard.rows.length === 0 || !posting.rows.length) {
+          throw bad();
+        }
+        compareControls(standard.controls, posting.controls);
         if (standard.rows.every(row => !row.delivery_commission?.quantity && !row.return_commission?.quantity)) {
           throw new ReportError("realization_no_activity");
         }
+        // A correction may appear while the two export jobs are in flight.
+        const current = oneReport(await post(REPORTS + "/list", period, headers, deadline), period);
+        if (current.number !== report.number) throw bad();
         jobs.delete(key);
-        return { ok: true, rows: standard.rows, rawRowCount: standard.rows.length, completeness: "verified" };
+        return {
+          ok: true, rows: standard.rows, rawRowCount: standard.rows.length, completeness: "verified",
+          evidence: {
+            documentNumber: /^\d{1,20}$/.test(report.number) ? report.number : null,
+            issueDate: standard.identity.issueDate,
+            versionBasis: "document_number_and_issue_date",
+            detailRowCount: posting.rows.length,
+            uniqueSkuCount: new Set(standard.rows.map(row => row.item?.sku)).size,
+          },
+        };
       } catch (error) {
         if (error instanceof ReportError && error.code === "rate_limited") {
           active.nextCheckAt = Date.now() + (error.retryMs ?? POLL_INTERVAL_MS);

@@ -24,7 +24,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
 import { decryptOzonApiKey, isEncryptionConfigured } from "../_lib/crypto";
 import { monthToRange, fetchOzonTransactions, aggregateDraft } from "../_lib/finance";
-import { loadRealizationDiagnostic } from "../_lib/realization";
+import { buildRealizationDiagnostic, loadRealizationDiagnostic } from "../_lib/realization";
+import { fetchNumberedRealization } from "../_lib/numbered-realization";
 import type { CatalogRow } from "../_lib/postings";
 import { loadAndComputeApiProfit, parseManualExpenses } from "../_lib/profit";
 
@@ -571,11 +572,8 @@ export async function POST(req: NextRequest) {
   // (себестоимость/база налога боевого расчёта). Не влияет на legacyOnly/skipTypes/
   // новые методы; ничего не списывает и не сохраняет. См. блок 7 ниже.
   let checkRealization = false;
-  // realizationOnly=true — ИЗОЛИРОВАННЫЙ прогон ТОЛЬКО блока 7 (realization): ни
-  // новые методы (types/by-day/FBO/FBS/accrual_postings), ни legacy (даже если
-  // legacyOnly тоже передан) НЕ запускаются вовсе. Подразумевает checkRealization
-  // (не нужно передавать оба). Realization получает ВЕСЬ 40-секундный бюджет
-  // диагностики для себя — тот же паттерн, что legacyOnly у блока 6.
+  // realizationOnly=true: только номерные отчёты реализации. Этот режим
+  // не запрашивает начисления, отправления или прежний finance API.
   let realizationOnly = false;
   // fullCalcCheck=true — ИЗОЛИРОВАННЫЙ вызов РЕАЛЬНОГО loadAndComputeApiProfit
   // (тот же модуль, что save-calculation) с явным opts.forceAccrual:true —
@@ -682,6 +680,31 @@ export async function POST(req: NextRequest) {
     "Api-Key": apiKey,
     "Content-Type": "application/json",
   };
+
+  if (realizationOnly && !fullCalcCheck) {
+    const [year, monthNumber] = month.split("-").map(Number);
+    const fetched = await fetchNumberedRealization(clientId, apiKey, monthNumber, year);
+    const report = buildRealizationDiagnostic(fetched, [], monthNumber, year);
+    const dataComplete = fetched.ok && report.completeness === "verified" && report.rowCount > 0;
+    return NextResponse.json({
+      ok: true,
+      month,
+      realizationOnly: true,
+      truncated: !dataComplete,
+      realizationCheck: {
+        source: "numbered_realization",
+        connected: report.connected,
+        errorCode: report.errorCode ?? null,
+        period: { month: report.month, year: report.year },
+        rowCount: report.rowCount,
+        completeness: report.completeness,
+        dataComplete,
+        fieldsPresent: report.fieldsPresent,
+        sums: report.sums,
+        evidence: fetched.ok ? fetched.evidence : null,
+      },
+    }, { headers: NO_STORE });
+  }
 
   // ======= 8) fullCalcCheck — РЕАЛЬНЫЙ полный расчёт через loadAndComputeApiProfit
   // с явным opts.forceAccrual:true =========================================
@@ -1614,6 +1637,7 @@ export async function POST(req: NextRequest) {
       rz.sums.taxRevenueBase > 0;
     realizationIncomplete = !dataComplete;
     realizationCheck = {
+      source: "legacy_realization_comparison",
       connected: rz.connected,
       errorCode: rz.errorCode ?? null,
       period: { month: rz.month, year: rz.year },
