@@ -62,6 +62,7 @@ const SOURCES = [
   "app/api/cloud/calculations/route.ts",
   "app/api/cloud/report-history/route.ts",
   "app/api/ozon/report/route.ts",
+  "app/api/ozon/accrual-migration-diagnostic/route.ts",
   "app/api/ai/profit-advice/route.ts",
   "app/api/cloud/products/import-missing/route.ts",
   "app/api/ozon/_lib/realization-catalog-sync.ts",
