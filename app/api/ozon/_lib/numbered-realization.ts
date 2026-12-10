@@ -28,6 +28,7 @@ type NumberedResult = Failure | (Extract<RealizationFetchResult, { ok: true }> &
     versionBasis: "document_number_and_issue_date";
     detailRowCount: number;
     uniqueSkuCount: number;
+    skuTotalsSha256: string;
   };
 });
 type Period = { from: string; to: string };
@@ -244,12 +245,12 @@ type FinancialControl = [string, number, string, number, number, number, number]
 type Totals = [bigint, bigint, bigint, bigint];
 const ZERO = BigInt(0);
 
-function controlsByProduct(controls: string[]): Map<string, Totals> {
-  const grouped = new Map<string, Totals>();
+function groupControls<Key>(controls: string[], keyOf: (control: FinancialControl) => Key): Map<Key, Totals> {
+  const grouped = new Map<Key, Totals>();
   for (const control of controls) {
-    const [offer, sku, barcode, sold, returned, salesAmount, returnsAmount] =
-      JSON.parse(control) as FinancialControl;
-    const key = JSON.stringify([offer, sku, barcode]);
+    const tuple = JSON.parse(control) as FinancialControl;
+    const [, , , sold, returned, salesAmount, returnsAmount] = tuple;
+    const key = keyOf(tuple);
     const [sq, rq, sa, ra] = grouped.get(key) ?? [ZERO, ZERO, ZERO, ZERO];
     grouped.set(key, [
       sq + BigInt(sold), rq + BigInt(returned), sa + BigInt(salesAmount), ra + BigInt(returnsAmount),
@@ -277,8 +278,9 @@ function checkPostingIdentities(csv: string, rows: RealizationRow[]): void {
 }
 
 function compareControls(a: string[], b: string[]): void {
-  const left = controlsByProduct(a);
-  const right = controlsByProduct(b);
+  const productKey = ([offer, sku, barcode]: FinancialControl) => JSON.stringify([offer, sku, barcode]);
+  const left = groupControls(a, productKey);
+  const right = groupControls(b, productKey);
   if (left.size !== right.size) throw bad();
   for (const [key, expected] of left) {
     const actual = right.get(key);
@@ -361,6 +363,9 @@ export async function fetchNumberedRealization(
         // A correction may appear while the two export jobs are in flight.
         const current = oneReport(await post(REPORTS + "/list", period, headers, deadline), period);
         if (current.number !== report.number) throw bad();
+        const bySku = groupControls(standard.controls, ([, sku]) => sku);
+        const skuTotals = [...bySku].sort(([a], [b]) => a - b)
+          .map(([sku, totals]) => [sku, ...totals.map(String)]);
         jobs.delete(key);
         return {
           ok: true, rows: standard.rows, rawRowCount: standard.rows.length, completeness: "verified",
@@ -369,7 +374,8 @@ export async function fetchNumberedRealization(
             issueDate: standard.identity.issueDate,
             versionBasis: "document_number_and_issue_date",
             detailRowCount: posting.rows.length,
-            uniqueSkuCount: new Set(standard.rows.map(row => row.item?.sku)).size,
+            uniqueSkuCount: bySku.size,
+            skuTotalsSha256: createHash("sha256").update(JSON.stringify(skuTotals)).digest("hex"),
           },
         };
       } catch (error) {

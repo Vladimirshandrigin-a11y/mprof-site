@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { test, mock } from "node:test";
 import { authLib, BUILD_DIR, cryptoLib, nextServer } from "./helpers/modules.mjs";
@@ -68,6 +69,9 @@ test("owner diagnostic calls the numbered reports and never writes or falls back
   assert.equal(checked.realizationCheck.sums.saleQuantity, 16);
   assert.equal(checked.realizationCheck.evidence.documentNumber, "21348181");
   assert.equal(checked.realizationCheck.evidence.uniqueSkuCount, 3);
+  const totals = [[111, "10", "2", "150000", "30000"], [222, "5", "0", "90000", "0"], [333, "1", "0", "10000", "0"]];
+  const expectedDigest = createHash("sha256").update(JSON.stringify(totals)).digest("hex");
+  assert.equal(checked.realizationCheck.evidence.skuTotalsSha256, expectedDigest);
   const methods = fixture.calls.map(call => call.p);
   for (const suffix of ["/list", "/number/create", "/number/posting/create", "/report/info"]) {
     assert.ok(methods.some(method => method.endsWith(suffix)));
