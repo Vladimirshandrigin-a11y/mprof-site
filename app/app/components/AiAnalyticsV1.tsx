@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { supabase } from "../lib/supabase-cloud";
-import { AI_ANALYTICS_ENABLED, AI_PAID_NOTICE } from "../../ai-release";
+import { AI_ANALYTICS_ENABLED } from "../../ai-release";
 
 // ============================================================================
 // AI Аналитика v1 — компактный платный блок.
@@ -257,7 +257,9 @@ export function AiAnalyticsV1({
       <div className="aiv1-state">
         <p className="aiv1-state-title">Аналитика временно недоступна</p>
         <p className="aiv1-state-note">
-          {hasPremium ? AI_PAID_NOTICE : "Здесь появятся рекомендации по вашим расчётам."}
+          {hasPremium
+            ? "Ваши расчёты, история и оплаченный доступ сохранены."
+            : "Здесь появятся рекомендации по вашим расчётам."}
         </p>
       </div>
     );
