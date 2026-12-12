@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
+import { AI_ANALYTICS_ENABLED } from "../../../ai-release";
 
 // LLM-вызов требует Node-рантайма (серверный ключ, произвольные заголовки).
 export const runtime = "nodejs";
@@ -1263,6 +1264,12 @@ function buildPrompt(d: SanitizedData): { system: string; user: string } {
 // ============================================================================
 
 export async function POST(req: NextRequest) {
+  if (!AI_ANALYTICS_ENABLED) {
+    return NextResponse.json(
+      { code: "ai_coming_soon", retryable: false },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
   // Безопасная диагностика без секретов: сам факт вызова роута (виден в server
   // logs Timeweb, в т.ч. в production). Ключи/токены/тело с PII здесь НЕ пишем.
   aiLog("ai route called");

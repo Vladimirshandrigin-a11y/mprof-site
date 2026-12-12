@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { authenticateRequest } from "../../cloud/_lib/auth";
+import { AI_ANALYTICS_ENABLED } from "../../../ai-release";
 
 // LLM-вызов требует Node-рантайма (серверный ключ, произвольные заголовки).
 export const runtime = "nodejs";
@@ -379,6 +380,7 @@ const noStore = { "Cache-Control": "no-store" } as const;
 
 // Безопасные коды ошибок Gateway, которые отдаём фронту (без секретов/деталей).
 type GatewayErrorCode =
+  | "gateway_disabled"
   | "gateway_timeout"
   | "gateway_rate_limited"
   | "gateway_http_5xx"
@@ -570,6 +572,12 @@ async function callGatewayWithRetry(
 // ---------- handler ----------
 
 export async function POST(req: NextRequest) {
+  if (!AI_ANALYTICS_ENABLED) {
+    return NextResponse.json(
+      { code: "ai_coming_soon", retryable: false },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
   aiLog("ai route called");
 
   // 1) Аутентификация (нет сессии → 401).
@@ -615,7 +623,7 @@ export async function POST(req: NextRequest) {
     maxTokens: MAX_TOKENS,
   });
   // Постоянные ошибки конфигурации — без retry, честно «недоступно».
-  if (!key) return gatewayError("gateway_unavailable", "missing_api_key", false);
+  if (!key) return gatewayError("gateway_disabled", "missing_api_key", false);
   if (/[=\s]/.test(key))
     return gatewayError("gateway_unavailable", "invalid_key_format", false);
 

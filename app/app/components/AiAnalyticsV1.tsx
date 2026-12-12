@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { supabase } from "../lib/supabase-cloud";
+import { AI_ANALYTICS_ENABLED } from "../../ai-release";
 
 // ============================================================================
 // AI Аналитика v1 — компактный платный блок.
@@ -89,7 +90,7 @@ type Props = {
   onFulfillmentManualChange?: (mode: FulfillmentMode) => void;
 };
 
-type Status = "idle" | "loading" | "ready" | "error";
+type Status = "idle" | "loading" | "ready" | "error" | "disabled" | "restricted";
 
 const SparkIcon = () => (
   <span className="ai-spark" aria-hidden="true">
@@ -128,6 +129,8 @@ export function AiAnalyticsV1({
   // и по кнопке «Повторить анализ». Зависит только от hasPremium/payloadSig.
   const loadAiAdvice = useCallback(
     async (opts?: { isAutoRetry?: boolean }) => {
+      if (!AI_ANALYTICS_ENABLED) return;
+
       // Без премиума, без данных ИЛИ пока схема доставки не выбрана — запрос не
       // уходит (сервер тоже проверяет премиум/данные). "unknown" = «не выбрано».
       if (!hasPremium || !payloadSig || fulfillmentManual === "unknown") {
@@ -172,12 +175,21 @@ export function AiAnalyticsV1({
           signal: controller.signal,
         });
         if (!isCurrent()) return;
+        if (res.status === 403) {
+          setStatus("restricted");
+          return;
+        }
         if (!res.ok) {
           setStatus("error");
           return;
         }
         const json = (await res.json()) as ApiResponse;
         if (!isCurrent()) return;
+
+        if (json.source === "timeweb_gateway_error" && json.errorCode === "gateway_disabled") {
+          setStatus("disabled");
+          return;
+        }
 
         if (json.source === "timeweb_gateway" && isValidDoc(json.aiDoc)) {
           setDoc({
@@ -240,7 +252,18 @@ export function AiAnalyticsV1({
   // ── состояния без реального AI ──────────────────────────────────────────────
   let body: ReactNode;
 
-  if (!hasPremium) {
+  if (!AI_ANALYTICS_ENABLED) {
+    body = (
+      <div className="aiv1-state">
+        <p className="aiv1-state-title">Аналитика временно недоступна</p>
+        <p className="aiv1-state-note">
+          {hasPremium
+            ? "Ваши расчёты, история и оплаченный доступ сохранены."
+            : "Здесь появятся рекомендации по вашим расчётам."}
+        </p>
+      </div>
+    );
+  } else if (!hasPremium || status === "restricted") {
     body = (
       <div className="aiv1-state" role="status">
         <span className="aiv1-lock" aria-hidden="true">
@@ -289,6 +312,13 @@ export function AiAnalyticsV1({
         <span className="aiv1-spinner" aria-hidden="true" />
         <p className="aiv1-state-title">AI анализирует отчёт…</p>
         <p className="aiv1-state-note">Это занимает несколько секунд.</p>
+      </div>
+    );
+  } else if (status === "disabled") {
+    body = (
+      <div className="aiv1-state" role="status" aria-live="polite">
+        <p className="aiv1-state-title">AI-аналитика временно недоступна</p>
+        <p className="aiv1-state-note">Ваши расчёты, история и подписка сохранены.</p>
       </div>
     );
   } else if (status === "error") {
@@ -418,9 +448,13 @@ export function AiAnalyticsV1({
             <div className="aiv1-title-col">
               <div className="aiv1-title">AI Аналитика</div>
               <div className="aiv1-subtitle">
-                Персональный анализ на основе вашего отчёта
+                {AI_ANALYTICS_ENABLED ? (
+                  "Персональный анализ на основе вашего отчёта"
+                ) : (
+                  <span className="aiv1-coming-soon">Скоро</span>
+                )}
               </div>
-              {hasPremium && payloadSig ? (
+              {AI_ANALYTICS_ENABLED && hasPremium && payloadSig ? (
                 // Обязательный ручной выбор схемы доставки перед запуском AI.
                 // Автоопределения нет — это единственный источник значения. Выбор
                 // уходит в родителя → меняет payload → AI стартует (через тот же
@@ -539,6 +573,15 @@ export function AiAnalyticsV1({
           opacity: 0.72;
           margin-top: 0.22rem;
           overflow-wrap: anywhere;
+        }
+        .aiv1-coming-soon {
+          display: inline-block;
+          padding: 0.2rem 0.45rem;
+          border: 1px solid rgba(232, 201, 122, 0.4);
+          border-radius: 999px;
+          color: #e8c97a;
+          font-size: 0.65rem;
+          opacity: 1;
         }
         /* бейдж схемы доставки — тот же тёмно-золотой стиль (gold pill). Не влияет
            на высоту карты (контент в абсолютном .aiv1-fill), .aiv1-scroll/grid не

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import type { User } from "@supabase/supabase-js"
 import appLoaderStyles from "./app-loader.module.css"
+import { AI_ANALYTICS_ENABLED, AI_PAID_NOTICE } from "../ai-release"
 import { LEGACY_DETAIL_UNAVAILABLE, readLegacyUpdProductDetail } from "./lib/legacy-upd-display"
 import type { ProductBreakdownRow } from "./lib/product-breakdown-calc"
 import { AnalyticsBlock } from "./components/AnalyticsBlock"
@@ -837,12 +838,12 @@ function formatSupabaseError(err: unknown): {
   };
 }
 
-const AI_STAGES = [
+const MANUAL_CALCULATION_STAGES = [
   "Анализируем выручку…",
   "Проверяем комиссии…",
   "Считаем маржинальность…",
-  "Ищем слабые места…",
-  "Формируем рекомендации…",
+  "Готовим результат…",
+  "Сохраняем расчёт…",
 ];
 
 const MANUAL_DRAFT_KEY = "mprof_manual_before_sign_in";
@@ -2463,7 +2464,7 @@ export default function AppPage() {
   const [isCalculating, setIsCalculating] = useState(false);
   const [analysisStage, setAnalysisStage] = useState(0);
 
-  // циклируем стадии AI-анализа каждые ~700мс пока идёт расчёт
+  // Показываем стадии ручного расчёта.
   useEffect(() => {
     if (!isCalculating) {
       setAnalysisStage(0);
@@ -2474,7 +2475,7 @@ export default function AppPage() {
       typeof window !== "undefined" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reduced) {
-      setAnalysisStage(AI_STAGES.length - 1);
+      setAnalysisStage(MANUAL_CALCULATION_STAGES.length - 1);
       return;
     }
 
@@ -2482,7 +2483,7 @@ export default function AppPage() {
     let i = 0;
     const interval = window.setInterval(() => {
       i++;
-      if (i < AI_STAGES.length) {
+      if (i < MANUAL_CALCULATION_STAGES.length) {
         setAnalysisStage(i);
       } else {
         window.clearInterval(interval);
@@ -4156,7 +4157,7 @@ export default function AppPage() {
       // Этим ключом запрос уже отправлялся (исход неизвестен)? Тогда отказ или
       // «недоступно» в ответ на ЭТОТ запрос не закрывают операцию.
       const earlier = store.markSent(uid, ident);
-      // 5 стадий × 700мс — минимальная задержка для AI processing overlay.
+      // 5 стадий × 700мс — минимальная задержка для индикатора расчёта.
       const minDelay = new Promise<void>((r) => setTimeout(r, 3600));
       const [res] = await Promise.all([saveManualCalculationOperation({ operationId, inputs }), minDelay]);
       const ui = opOutcomeUi(res, "manual", earlier);
@@ -8705,7 +8706,7 @@ body{margin:0;background:var(--void);color:var(--txt);font-family:var(--sans);li
                 className="ai-proc-overlay"
                 role="status"
                 aria-live="polite"
-                aria-label="Идёт AI-анализ расчёта"
+                aria-label="Идёт расчёт чистой прибыли"
               >
                 <div className="ai-proc-card">
                   <span className="ai-proc-border" aria-hidden="true" />
@@ -8719,11 +8720,11 @@ body{margin:0;background:var(--void);color:var(--txt);font-family:var(--sans);li
                   </div>
 
                   <div className="ai-proc-title">
-                    AI <em>анализ</em> финансов
+                    Расчёт <em>чистой прибыли</em>
                   </div>
 
                   <ul className="ai-proc-stages">
-                    {AI_STAGES.map((s, i) => (
+                    {MANUAL_CALCULATION_STAGES.map((s, i) => (
                       <li
                         key={i}
                         className={
@@ -11043,6 +11044,11 @@ body{margin:0;background:var(--void);color:var(--txt);font-family:var(--sans);li
                             : ""}
                           . Без автопродления.
                         </p>
+                        {!AI_ANALYTICS_ENABLED && (
+                          <p className="cab-muted" style={{ marginTop: ".7rem" }}>
+                            {AI_PAID_NOTICE}
+                          </p>
+                        )}
                       </>
                     ) : (
                       <>

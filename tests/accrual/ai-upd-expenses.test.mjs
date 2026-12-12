@@ -43,7 +43,16 @@ function loadExpenseCategories() {
   return mod.exports.expenses;
 }
 const aggregate = loadExpenseCategories();
-const route = req("./api/ai/profit-advice/route.js");
+// These cases exercise the retained AI contract after an explicit opt-in.
+const previousAiRelease = process.env.NEXT_PUBLIC_MPROF_AI_ENABLED;
+let route;
+try {
+  process.env.NEXT_PUBLIC_MPROF_AI_ENABLED = "true";
+  route = req("./api/ai/profit-advice/route.js");
+} finally {
+  if (previousAiRelease === undefined) delete process.env.NEXT_PUBLIC_MPROF_AI_ENABLED;
+  else process.env.NEXT_PUBLIC_MPROF_AI_ENABLED = previousAiRelease;
+}
 
 const legacy = (extra = {}) => ({ kind: "net-profit-3file", ...extra });
 const record = (extra = {}) => ({

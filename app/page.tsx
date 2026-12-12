@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { TariffModal, type TariffTier } from "./components/TariffModal";
+import { AI_ANALYTICS_ENABLED, AI_COMING_SOON } from "./ai-release";
 
 const FAQS: { q: string; a: string }[] = [
   {
@@ -921,6 +922,7 @@ a{color:inherit;text-decoration:none}
               </svg>
             </span>
             <div className="ln-pay-note-txt">
+              {!AI_ANALYTICS_ENABLED && <>{AI_COMING_SOON}<br /></>}
               Оплата через ЮKassa, тариф включается автоматически после
               подтверждения платежа. Разовый тариф — один расчёт, «Безлимит» — 30
               дней с момента активации, а если он уже действует — 30 дней добавляются
