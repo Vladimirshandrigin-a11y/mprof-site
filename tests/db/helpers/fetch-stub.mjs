@@ -2,8 +2,8 @@
 //
 //   • https://api.yookassa.ru/…      → ответ, заданный тестом (настоящей ЮKassa нет);
 //   • https://api-seller.ozon.ru/…   → ответ, заданный тестом (state.ozon; настоящего Ozon нет);
-//   • http://supabase.test/auth/v1/user → пользователь из тестового JWT (как GoTrue getUser);
-//   • http://supabase.test/rest/v1/… → минимальная эмуляция PostgREST поверх НАСТОЯЩЕЙ
+//   • https://supabase.test/auth/v1/user → пользователь из тестового JWT (как GoTrue getUser);
+//   • https://supabase.test/rest/v1/… → минимальная эмуляция PostgREST поверх НАСТОЯЩЕЙ
 //     PostgreSQL: каждый HTTP-запрос — своё соединение из пула и своя транзакция от имени
 //     service_role (service-ключ) или authenticated с auth.uid() из JWT пользователя
 //     (user-scoped клиент). Покрыто ровно то, что вызывают обработчики через supabase-js:
@@ -12,7 +12,7 @@
 //   • любой другой адрес — ошибка (сеть в тестах запрещена).
 // Журнал всех запросов (метод, адрес, заголовки, тело) доступен тесту.
 
-export const SUPABASE_URL = "http://supabase.test";
+export const SUPABASE_URL = "https://supabase.test";
 export const SERVICE_KEY = "test-service-role-key";
 const YOOKASSA = "https://api.yookassa.ru/";
 const OZON = "https://api-seller.ozon.ru/";
@@ -72,6 +72,15 @@ function pgError(e, fn) {
 
 export function installFetch() {
   const realFetch = globalThis.fetch;
+  // The stub intercepts HTTPS in memory. The dispatcher never opens a socket
+  // with these placeholders. The transport test exercises real certificates.
+  const transport = {
+    MPROF_SUPABASE_SERVER_URL: SUPABASE_URL,
+    MPROF_SUPABASE_MTLS_CERT: "unused-test-certificate",
+    MPROF_SUPABASE_MTLS_KEY: "unused-test-private-key",
+  };
+  const previous = Object.fromEntries(Object.keys(transport).map(name => [name, process.env[name]]));
+  Object.assign(process.env, transport);
   const state = {
     /** Все запросы: { method, url, path, headers, body }. */
     log: [],
@@ -225,6 +234,10 @@ export function installFetch() {
     state,
     restore() {
       globalThis.fetch = realFetch;
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
     },
     /** Запросы к БД (без ЮKassa). */
     dbRequests: () => state.log.filter((r) => r.url.startsWith(SUPABASE_URL)),
