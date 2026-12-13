@@ -9,11 +9,7 @@ export function getSupabaseServerTransport(): ServerTransport | null {
   const { MPROF_SUPABASE_SERVER_URL: rawUrl, MPROF_SUPABASE_MTLS_CERT: cert,
     MPROF_SUPABASE_MTLS_KEY: key, MPROF_SUPABASE_MTLS_CA: ca } = process.env;
 
-  if (rawUrl === undefined && cert === undefined && key === undefined && ca === undefined) {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    return url ? { url } : null;
-  }
-
+  // The RU rollback release must not use a public endpoint for server requests.
   if (secureTransport) return secureTransport;
   if (!rawUrl || !cert?.trim() || !key?.trim()) return null;
 
@@ -26,6 +22,9 @@ export function getSupabaseServerTransport(): ServerTransport | null {
     // browser bundle. A redirect cannot forward tokens or the client identity.
     const dispatcher = new Agent({
       connections: 10,
+      // Open a fresh connection for each request if reuse of the primary
+      // transport's sockets was the reason for the rollback.
+      pipelining: 0,
       connect: { cert, key, ...(ca ? { ca } : {}), rejectUnauthorized: true, timeout: 5000 },
     });
     const serverFetch: typeof fetch = (input, init) => {

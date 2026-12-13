@@ -33,7 +33,7 @@ test("server-only transport fails closed and uses mTLS for writes and RPC", asyn
   try {
     for (const name of names) delete process.env[name];
     process.env.NEXT_PUBLIC_SUPABASE_URL = "https://public.example.test";
-    assert.deepEqual(getSupabaseServerTransport(), { url: "https://public.example.test" });
+    assert.equal(getSupabaseServerTransport(), null);
     process.env.MPROF_SUPABASE_SERVER_URL = "http://127.0.0.1:8000";
     assert.equal(getSupabaseServerTransport(), null);
 
