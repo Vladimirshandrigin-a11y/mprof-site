@@ -22,6 +22,8 @@ import { MIGRATION, buildRequire, payTestEnv, read, root, runScript } from "./he
 const BASE_SHA = "b1264168cf1f3abac0c672f600fd0884566b4674"; // production до PR #105
 const HEAD_BEFORE_FENCE = "143434f7a2d552805c7a7e9b91b429b0e32b5752"; // первая версия PR #105
 const MIGRATION_PATH = "supabase/migrations/20260927_unlimited_payment_extension.sql";
+const EXCEPTIONS_PATH = "supabase/migrations/20261214193000_yookassa_webhook_exceptions.sql";
+const EXCEPTIONS_ENDPOINT = "/rest/v1/yookassa_webhook_exceptions";
 
 const gitShow = (sha, p) => {
   try {
@@ -115,7 +117,10 @@ beforeEach(() => net.reset());
 describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", () => {
   let db;
   before(async () => {
-    db = await freshDb({ extraMigrations: [read("supabase/migrations/20261125155702_payment_intents.sql")] });
+    db = await freshDb({ extraMigrations: [
+      read("supabase/migrations/20261125155702_payment_intents.sql"),
+      read(EXCEPTIONS_PATH),
+    ] });
   });
   beforeEach(() => {
     state.pool = db.pool(12);
@@ -219,13 +224,13 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
     });
   }
 
-  it("RPC отказала (платёж не той подписки) → 200 ok:false, срок не меняется", async () => {
+  it("платёж не той подписки получает 422, срок не меняется", async () => {
     const u = await db.user();
     const s = await db.sub(u, "unlimited", { paymentId: "pay-already-bound-elsewhere" });
     paid({ id: s.id, paymentId: "pay-other" }, "unlimited"); // metadata указывает на эту подписку
     const snap = await db.snapshot();
     const out = await webhook(CURRENT, "pay-other");
-    assert.equal(out.status, 200);
+    assert.equal(out.status, 422);
     assert.deepEqual(out.body, { ok: false, reason: "payment_mismatch" });
     assert.equal(await db.snapshot(), snap);
   });
@@ -234,11 +239,11 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
     ["ЮKassa: платёж не найден (404)", { httpStatus: 404 }, 502, { ok: false, error: "verification_failed" }],
     ["ЮKassa: 500", { httpStatus: 500 }, 502, { ok: false, error: "verification_failed" }],
     ["ЮKassa недоступна", { networkError: true }, 502, { ok: false, error: "verification_failed" }],
-    ["ЮKassa: pending", { status: "pending", paid: false }, 200, { ok: true, ignored: true, status: "pending" }],
-    ["ЮKassa: succeeded, но paid=false", { paid: false }, 200, { ok: true, ignored: true, status: "succeeded" }],
-    ["ЮKassa: сумма 448", { amount: { value: "448.00", currency: "RUB" } }, 200, { ok: false, reason: "amount_mismatch" }],
-    ["ЮKassa: валюта USD", { amount: { value: "449.00", currency: "USD" } }, 200, { ok: false, reason: "amount_mismatch" }],
-    ["ЮKassa: тариф single", { metadata: "single" }, 200, { ok: false, reason: "plan_mismatch" }],
+    ["ЮKassa: pending", { status: "pending", paid: false }, 409, { ok: false, error: "payment_not_confirmed" }],
+    ["ЮKassa: succeeded, но paid=false", { paid: false }, 409, { ok: false, error: "payment_not_confirmed" }],
+    ["ЮKassa: сумма 448", { amount: { value: "448.00", currency: "RUB" } }, 422, { ok: false, reason: "amount_mismatch" }],
+    ["ЮKassa: валюта USD", { amount: { value: "449.00", currency: "USD" } }, 422, { ok: false, reason: "amount_mismatch" }],
+    ["ЮKassa: тариф single", { metadata: "single" }, 422, { ok: false, reason: "plan_mismatch" }],
   ];
   for (const [title, over, status, body] of verificationFailures) {
     it(`отказ проверки платежа не вызывает выдачу: ${title}`, async () => {
@@ -255,7 +260,7 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
       assert.equal(out.status, status);
       assert.deepEqual(out.body, body);
       assert.equal(net.rpcCalls().length, 0);
-      assert.deepEqual(writes(), []);
+      assert.deepEqual(writes().map((entry) => entry.path), status === 422 ? [EXCEPTIONS_ENDPOINT] : []);
       assert.equal(await db.snapshot(), snap);
     });
   }
@@ -264,6 +269,53 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
     const out = await webhook(CURRENT, null, { event: "payment.succeeded", object: {} });
     assert.equal(out.status, 400);
     assert.deepEqual(state.log, []);
+  });
+
+  it("некорректный ID не доходит до провайдера", async () => {
+    const out = await webhook(CURRENT, "invalid/payment");
+    assert.equal(out.status, 400);
+    assert.deepEqual(state.log, []);
+  });
+
+  it("подтверждённое ожидание capture подтверждается только после записи", async () => {
+    const id = "still-waiting-for-capture";
+    paid({ paymentId: id }, "single", { status: "waiting_for_capture", paid: false, metadata: {} });
+    const body = { type: "notification", event: "payment.waiting_for_capture", object: { id } };
+    const block = (req) => req.path === EXCEPTIONS_ENDPOINT;
+    state.dropAfterCommit = block;
+    try {
+      assert.equal((await webhook(CURRENT, id, body)).status, 503);
+    } finally {
+      state.dropAfterCommit = null;
+    }
+    assert.equal((await webhook(CURRENT, id, body)).status, 200);
+    const { rows } = await db.main.query(
+      "select reason from public.yookassa_webhook_exceptions where object_id=$1", [id]);
+    assert.deepEqual(rows, [{ reason: "waiting_for_capture" }]);
+    assert.equal(net.rpcCalls().length, 0);
+  });
+
+  it("неизвестный платёж сохраняется при повторах, сверка позже выдаёт права только один раз", async () => {
+    const id = "old-verified-payment";
+    const u = await db.user();
+    paid({ paymentId: id }, "single", { metadata: {} });
+    const original = await db.snapshot();
+    const replies = await Promise.all([1, 2, 3].map(() => webhook(CURRENT, id)));
+    assert.ok(replies.every((reply) => reply.status === 503 && reply.body.reason === "subscription_not_found"));
+    assert.equal(await db.snapshot(), original);
+    const { rows } = await db.main.query(
+      "select shop_id, event, payment_id, amount, currency, reason from public.yookassa_webhook_exceptions where object_id=$1", [id]);
+    assert.deepEqual(rows, [{
+      shop_id: "test-shop", event: "payment.succeeded", payment_id: id,
+      amount: "149.00", currency: "RUB", reason: "subscription_not_found",
+    }]);
+
+    // The operator finds the binding in the reconciled records after webhook retries end.
+    const sub = await db.sub(u, "single", { paymentId: id });
+    const restored = await webhook(CURRENT, id);
+    assert.equal(restored.body.granted, true);
+    assert.equal((await webhook(CURRENT, id)).body.granted, false);
+    assert.equal((await db.subRow(sub.id)).status, "active");
   });
 
   it("разовый кредит: один атомарный receipt, повтор не начисляет заново и не меняет premium", async () => {
@@ -285,7 +337,7 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
       const u = await db.user(); const s = await db.sub(u, "single");
       paid(s, "single", { amount: { value, currency: "RUB" } });
       const out = await webhook(CURRENT, s.paymentId);
-      assert.deepEqual(out, { status: 200, body: { ok: false, reason: "amount_mismatch" } });
+      assert.deepEqual(out, { status: 422, body: { ok: false, reason: "amount_mismatch" } });
       assert.equal((await db.subRow(s.id)).status, "pending");
       assert.equal(net.rpcCalls().length, 0);
     });
@@ -304,7 +356,7 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
     const u = await db.user(); const s = await db.sub(u, "single");
     paid({ id: s.id, paymentId: "another-provider-payment" }, "single");
     const out = await webhook(CURRENT, "another-provider-payment");
-    assert.deepEqual(out, { status: 200, body: { ok: false, reason: "payment_mismatch" } });
+    assert.deepEqual(out, { status: 422, body: { ok: false, reason: "payment_mismatch" } });
     assert.equal((await db.subRow(s.id)).status, "pending");
     assert.equal(net.rpcCalls().length, 0);
   });
@@ -347,7 +399,7 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
     const u = await db.user(); const s = await db.sub(u, "single");
     paid({ id: s.id, paymentId: "other-cancel" }, "single", { status: "canceled", paid: false });
     const out = await webhook(CURRENT, "other-cancel");
-    assert.deepEqual(out, { status: 200, body: { ok: false, reason: "payment_mismatch" } });
+    assert.deepEqual(out, { status: 422, body: { ok: false, reason: "payment_mismatch" } });
     assert.equal((await db.subRow(s.id)).status, "pending");
   });
 
@@ -403,7 +455,7 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
     assert.equal(out.status, 500);
     assert.deepEqual(out.body, { ok: false, error: "migration_missing" });
     assert.equal(net.rpcCalls().length, 1);
-    assert.deepEqual(writes().map((r) => r.path), ["/rest/v1/rpc/grant_unlimited_payment"]);
+    assert.deepEqual(writes().map((r) => r.path), ["/rest/v1/rpc/grant_unlimited_payment", EXCEPTIONS_ENDPOINT]);
     assert.equal(await bare.snapshot(), snap);
 
     await runScript(bare.main, MIGRATION);
