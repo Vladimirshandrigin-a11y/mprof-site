@@ -6,11 +6,13 @@ on:
     paths:
       - '.github/scripts/qa_backup_watch.py'
       - '.github/workflows/qa-s3-*.yml'
+      - '.github/workflows/ru-s3-*.yml'
   push:
     branches: [main]
     paths:
       - '.github/scripts/qa_backup_watch.py'
       - '.github/workflows/qa-s3-*.yml'
+      - '.github/workflows/ru-s3-*.yml'
 
 permissions:
   contents: read
@@ -25,9 +27,10 @@ jobs:
           persist-credentials: false
       - name: Validate workflow YAML and offline backup classification
         run: |
-          ruby -r yaml -e 'ARGV.each { |file| YAML.parse_file(file) }' .github/workflows/qa-s3-*.yml
+          ruby -r yaml -e 'ARGV.each { |file| YAML.parse_file(file) }' .github/workflows/qa-s3-*.yml .github/workflows/ru-s3-*.yml
           python3 - <<'PY'
           from datetime import datetime, timedelta, timezone
+          import json
           import runpy
           from unittest.mock import patch
           import subprocess
@@ -40,6 +43,21 @@ jobs:
           assert classify(pair[:1], now) == "BACKUP_INCOMPLETE"
           assert classify([], now) == "BACKUP_MISSING"
           assert classify(pair, now + timedelta(days=1)) == "BACKUP_STALE"
+          ru_now = now.replace(hour=3, minute=13)
+          ru_key = "ru-primary/daily/20261203T024501Z-" + "0" * 32 + "/working.dump.age"
+          ru_pair = [{"Key": ru_key, "Size": 12}, {"Key": ru_key + ".sha256", "Size": 83}]
+          assert classify(ru_pair, ru_now, "ru") == "BACKUP_FRESH"
+          assert classify(ru_pair[:1], ru_now, "ru") == "BACKUP_INCOMPLETE"
+          assert classify(pair, ru_now, "ru") == "BACKUP_MISSING"
+          assert classify(ru_pair, ru_now, "qa") == "BACKUP_MISSING"
+          assert classify(ru_pair, ru_now + timedelta(days=1), "ru") == "BACKUP_STALE"
+          with patch.dict("os.environ", {"RU_S3_BUCKET":"ru-fixture","AWS_ACCESS_KEY_ID":"fake","AWS_SECRET_ACCESS_KEY":"fake"}):
+              result = subprocess.CompletedProcess("aws", 0, stdout=json.dumps({"Contents": ru_pair}).encode())
+              with patch("subprocess.run", return_value=result) as listing:
+                  assert monitor["check_backup"](ru_now, "ru") == "BACKUP_FRESH"
+                  command = listing.call_args.args[0]
+                  assert command[:2] == ["aws", "s3api"] and command[2] == "list-objects-v2"
+                  assert command[command.index("--prefix") + 1] == "ru-primary/daily/"
           assert monitor["heartbeat_status"]([], now) == "MONITOR_SCHEDULE_MISSED"
           with patch.dict("os.environ", {"QA_S3_BUCKET":"qa-fixture","AWS_ACCESS_KEY_ID":"fake","AWS_SECRET_ACCESS_KEY":"fake"}):
               with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("aws", 30)):
