@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseAdmin } from "../_lib/supabase-admin";
 import { isYooKassaConfigured, getYooKassaPayment, getYooKassaRefund } from "../_lib/yookassa";
-import { handleVerifiedPayment, handleVerifiedRefund } from "../_lib/webhook-core";
+import { handleVerifiedPayment, handleVerifiedRefund, type Outcome } from "../_lib/webhook-core";
+import { recordVerifiedException } from "../_lib/webhook-exceptions";
 
 // ЮKassa шлёт webhook обычным POST с JSON — Node-рантайм, без кеша.
 export const runtime = "nodejs";
@@ -29,9 +30,9 @@ export const dynamic = "force-dynamic";
 //
 // Коды ответов: не смогли проверить платёж (сеть/5xx/404 у ЮKassa) → 502, чтобы
 // ЮKassa повторила уведомление и реальная оплата не потерялась. Проверили, но
-// условия не сошлись (не succeeded / mismatch) → 200 { ok:false } без активации.
-// Сбой записи в БД (в т.ч. не применена миграция) → 500: ЮKassa повторит
-// уведомление, а повтор уже выданного платежа ничего не начислит.
+// условия не сошлись → сохраняем подтверждённое исключение без выдачи прав.
+// Для неразрешённого исключения возвращаем статус без ACK. Повтор уже
+// проведённой операции безопасен благодаря существующим транзакциям RPC.
 // ============================================================================
 
 // Из тела берём ТОЛЬКО object.id — указатель на платёж. Статус/сумму/план НЕ
@@ -43,6 +44,7 @@ type Notification = {
 };
 const NO_STORE = { "Cache-Control": "no-store" } as const;
 const PAYMENT_EVENTS = new Set(["payment.succeeded", "payment.canceled", "payment.waiting_for_capture"]);
+const OBJECT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 export async function POST(req: NextRequest) {
   let rawBody: unknown;
@@ -62,7 +64,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: "unsupported_notification" }, { status: 400, headers: NO_STORE });
   }
   const objectId = body.object?.id;
-  if (typeof objectId !== "string" || !objectId.trim() || objectId.length > 128) {
+  if (typeof objectId !== "string" || !OBJECT_ID.test(objectId)) {
     return NextResponse.json(
       { ok: false, error: "invalid_notification" },
       { status: 400, headers: NO_STORE }
@@ -70,7 +72,8 @@ export async function POST(req: NextRequest) {
   }
 
   // Без ключей ЮKassa проверить платёж невозможно — ничего не активируем.
-  if (!isYooKassaConfigured()) {
+  const shopId = process.env.YOOKASSA_SHOP_ID;
+  if (!shopId || !isYooKassaConfigured()) {
     return NextResponse.json(
       { ok: false, error: "yookassa_not_configured" },
       { status: 503, headers: NO_STORE }
@@ -108,8 +111,43 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const outcome = refund
-    ? await handleVerifiedRefund(admin, refund, verify.payment)
-    : await handleVerifiedPayment(admin, verify.payment);
-  return NextResponse.json(outcome.body, { status: outcome.http, headers: NO_STORE });
+  const payment = verify.payment;
+  const waiting = !refund && body.event === "payment.waiting_for_capture"
+    && payment.status === "waiting_for_capture" && !payment.paid;
+  if (!refund && !waiting && payment.status !== "canceled" && !(payment.status === "succeeded" && payment.paid)) {
+    return NextResponse.json({ ok: false, error: "payment_not_confirmed" }, { status: 409, headers: NO_STORE });
+  }
+
+  const outcome: Outcome = waiting
+    ? { http: 200, body: { ok: true, reason: "waiting_for_capture" } }
+    : refund
+      ? await handleVerifiedRefund(admin, refund, payment)
+      : await handleVerifiedPayment(admin, payment);
+
+  if (!waiting && outcome.http === 200 && outcome.body.ok === true && !outcome.body.ignored) {
+    return NextResponse.json(outcome.body, { status: 200, headers: NO_STORE });
+  }
+
+  const reason = String(outcome.body.reason ?? outcome.body.error ?? "business_rejected");
+  const event = refund ? "refund.succeeded" : waiting ? "payment.waiting_for_capture"
+    : payment.status === "canceled" ? "payment.canceled" : "payment.succeeded";
+  const recorded = await recordVerifiedException(admin, {
+    shop_id: shopId,
+    event,
+    object_id: objectId,
+    payment_id: payment.id,
+    amount: refund?.amount ?? payment.amount,
+    reason,
+  });
+  if (!recorded && outcome.http !== 200) {
+    return NextResponse.json(outcome.body, { status: outcome.http, headers: NO_STORE });
+  }
+  if (!recorded) {
+    return NextResponse.json({ ok: false, error: "event_record_failed" }, { status: 503, headers: NO_STORE });
+  }
+
+  const status = waiting ? 200 : outcome.http !== 200 ? outcome.http
+    : reason === "subscription_not_found" ? 503 : 422;
+  const response = waiting || outcome.http !== 200 ? outcome.body : { ok: false, reason };
+  return NextResponse.json(response, { status, headers: NO_STORE });
 }

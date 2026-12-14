@@ -289,6 +289,9 @@ async function activateSingle(
     return { http: 500, body: { ok: false, error: "grant_failed" } };
   }
   if (!r.ok) return { http: 200, body: { ok: false, reason: r.reason ?? "grant_refused" } };
+  if (r.reason === "already_processed_legacy" && sub.provider_payment_id !== paymentId) {
+    return { http: 200, body: { ok: false, reason: "legacy_payment_unbound" } };
+  }
   return {
     http: 200,
     body: { ok: true, subscriptionId: sub.id, plan: "single", status: r.status ?? (r.granted === true ? "active" : sub.status), granted: r.granted === true },
