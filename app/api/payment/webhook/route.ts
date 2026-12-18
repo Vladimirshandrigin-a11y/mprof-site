@@ -112,8 +112,9 @@ export async function POST(req: NextRequest) {
   }
 
   const payment = verify.payment;
+  // A hold can have paid=true. Only succeeded can grant rights.
   const waiting = !refund && body.event === "payment.waiting_for_capture"
-    && payment.status === "waiting_for_capture" && !payment.paid;
+    && payment.status === "waiting_for_capture";
   if (!refund && !waiting && payment.status !== "canceled" && !(payment.status === "succeeded" && payment.paid)) {
     return NextResponse.json({ ok: false, error: "payment_not_confirmed" }, { status: 409, headers: NO_STORE });
   }

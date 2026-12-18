@@ -277,23 +277,27 @@ describe("текущий webhook (route.ts) → RPC grant_unlimited_payment", ()
     assert.deepEqual(state.log, []);
   });
 
-  it("подтверждённое ожидание capture подтверждается только после записи", async () => {
-    const id = "still-waiting-for-capture";
-    paid({ paymentId: id }, "single", { status: "waiting_for_capture", paid: false, metadata: {} });
-    const body = { type: "notification", event: "payment.waiting_for_capture", object: { id } };
-    const block = (req) => req.path === EXCEPTIONS_ENDPOINT;
-    state.dropAfterCommit = block;
-    try {
-      assert.equal((await webhook(CURRENT, id, body)).status, 503);
-    } finally {
-      state.dropAfterCommit = null;
-    }
-    assert.equal((await webhook(CURRENT, id, body)).status, 200);
-    const { rows } = await db.main.query(
-      "select reason from public.yookassa_webhook_exceptions where object_id=$1", [id]);
-    assert.deepEqual(rows, [{ reason: "waiting_for_capture" }]);
-    assert.equal(net.rpcCalls().length, 0);
-  });
+  for (const heldPaid of [false, true]) {
+    it(`capture с paid=${heldPaid} подтверждается только после записи без выдачи прав`, async () => {
+      const id = `still-waiting-for-capture-${heldPaid}`;
+      paid({ paymentId: id }, "single", { status: "waiting_for_capture", paid: heldPaid, metadata: {} });
+      const body = { type: "notification", event: "payment.waiting_for_capture", object: { id } };
+      const block = (req) => req.path === EXCEPTIONS_ENDPOINT;
+      state.dropAfterCommit = block;
+      try {
+        assert.equal((await webhook(CURRENT, id, body)).status, 503);
+      } finally {
+        state.dropAfterCommit = null;
+      }
+      const retries = await Promise.all([webhook(CURRENT, id, body), webhook(CURRENT, id, body)]);
+      assert.deepEqual(retries.map(r => r.status), [200, 200]);
+      assert.ok(writes().every(entry => entry.path === EXCEPTIONS_ENDPOINT));
+      const { rows } = await db.main.query(
+        "select reason from public.yookassa_webhook_exceptions where object_id=$1", [id]);
+      assert.deepEqual(rows, [{ reason: "waiting_for_capture" }]);
+      assert.equal(net.rpcCalls().length, 0);
+    });
+  }
 
   it("неизвестный платёж сохраняется при повторах, сверка позже выдаёт права только один раз", async () => {
     const id = "old-verified-payment";
