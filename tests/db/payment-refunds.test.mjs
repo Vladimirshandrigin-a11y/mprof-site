@@ -23,7 +23,8 @@ function providerObject(objects, id) {
 }
 
 before(async () => {
-  db = await freshDb({ fullSchema: true, migrated: false });
+  db = await freshDb({ fullSchema: true, migrated: false,
+    extraMigrations: [read("supabase/migrations/20261214193000_yookassa_webhook_exceptions.sql")] });
   net.state.pool = db.pool(12);
   net.state.yookassa = (id) => providerObject(payments, id);
   net.state.yookassaRefund = (id) => providerObject(refunds, id);
@@ -231,10 +232,37 @@ it("поддельные данные, чужая привязка и невер
   assert.equal((await notify("refund.succeeded", id)).status, 502);
   const mismatchId = confirmedRefund(sub);
   payments.get(sub.paymentId).metadata.subscription_id = randomUUID();
-  assert.equal((await notify("refund.succeeded", mismatchId)).body.reason, "refund_payment_mismatch");
+  assert.deepEqual(await notify("refund.succeeded", mismatchId),
+    { status: 422, body: { ok: false, reason: "refund_payment_mismatch" } });
   assert.equal((await db.subRow(sub.id)).status, "active");
   assert.ok(net.state.log.every((request) => !request.path.includes("/v3/refunds") || request.method === "GET"));
   assert.equal(net.rpcCalls().filter((request) => request.path.endsWith("/apply_payment_refund")).length, 0);
+});
+
+it("поздний возврат без подписки сохраняется один раз, не трогает другие права и закрыт от клиента", async () => {
+  const u = await db.user();
+  const kept = await order(u);
+  await issue(kept);
+  const unknown = { paymentId: "late-refund-payment", price: "149.00" };
+  payments.set(unknown.paymentId, {
+    id: unknown.paymentId, status: "succeeded", paid: true,
+    amount: { value: unknown.price, currency: "RUB" }, metadata: {},
+  });
+  const refundId = confirmedRefund(unknown, "19.00");
+  const replies = await Promise.all([1, 2, 3].map(() => notify("refund.succeeded", refundId)));
+  assert.ok(replies.every((reply) => reply.status === 503 && reply.body.reason === "subscription_not_found"));
+  const evidence = await db.main.query(
+    "select payment_id, amount, reason from public.yookassa_webhook_exceptions where event='refund.succeeded' and object_id=$1",
+    [refundId]);
+  assert.deepEqual(evidence.rows, [{ payment_id: unknown.paymentId, amount: "19.00", reason: "subscription_not_found" }]);
+  assert.equal((await db.subRow(kept.id)).status, "active");
+  assert.equal((await db.main.query("select count(*)::int as n from public.payment_refunds where refund_id=$1", [refundId])).rows[0].n, 0);
+  for (const role of ["anon", "authenticated"]) {
+    const client = await db.client(role);
+    await assert.rejects(client.query("select * from public.yookassa_webhook_exceptions"), { code: "42501" });
+  }
+  const service = await db.service();
+  await assert.rejects(service.query("delete from public.yookassa_webhook_exceptions"), { code: "42501" });
 });
 
 it("SQL возврата и журнал доступны только сервисной роли с минимальными правами", async () => {
