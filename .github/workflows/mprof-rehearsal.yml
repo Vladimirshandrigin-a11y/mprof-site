@@ -1,0 +1,28 @@
+name: M-PROF isolated rollback rehearsal
+on:
+  push:
+    branches: [codex/mprof-p08-linux-profile]
+permissions: {}
+jobs:
+  rehearsal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Fetch exact releases and harness
+        run: |
+          set -euo pipefail
+          for pair in "main:c6d91c21e9811ead1148cf96e2deea2f214b1cda" "reserve:a4660966a71671ca2c32382f554058e749d77eb8" "harness:$GITHUB_SHA"; do
+            mkdir "${pair%:*}"
+            git -C "${pair%:*}" init -q
+            git -C "${pair%:*}" fetch --depth 1 https://github.com/Vladimirshandrigin-a11y/mprof-site.git "${pair#*:}"
+            git -C "${pair%:*}" checkout -q --detach FETCH_HEAD
+            test "$(git -C "${pair%:*}" rev-parse HEAD)" = "${pair#*:}"
+          done
+          docker pull node:22-bookworm
+          for dir in main reserve; do
+            docker run --rm -v "$PWD/$dir:/app" -w /app node:22-bookworm npm ci --no-audit --no-fund
+            docker run --rm --network none -v "$PWD/$dir:/app" -w /app -e NEXT_TELEMETRY_DISABLED=1 -e NEXT_PUBLIC_SUPABASE_URL=https://example.invalid -e NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=synthetic-key node:22-bookworm npm run build
+          done
+      - name: Rehearse exact releases with isolated ingress and persistent synthetic state
+        run: |
+          docker run --rm --network none -v "$PWD:/lab" -w /lab node:22-bookworm node harness/rehearse.mjs /lab/main /lab/reserve
