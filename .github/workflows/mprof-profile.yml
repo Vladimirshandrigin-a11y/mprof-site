@@ -1,0 +1,51 @@
+name: M-PROF isolated Linux resource profile
+on:
+  push:
+    branches: [codex/mprof-p08-linux-profile]
+permissions: {}
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [c6d91c21e9811ead1148cf96e2deea2f214b1cda, a4660966a71671ca2c32382f554058e749d77eb8]
+    env:
+      CANDIDATE: ${{ matrix.sha }}
+    steps:
+      - name: Fetch candidate and dependencies
+        run: |
+          set -euxo pipefail
+          mkdir source
+          cd source
+          git init -q
+          git fetch --depth 1 https://github.com/Vladimirshandrigin-a11y/mprof-site.git "$CANDIDATE"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          docker pull node:22-bookworm
+          docker run --rm --cpus=1 --memory=4g --memory-swap=4g -v "$PWD:/app" -w /app node:22-bookworm npm ci --no-audit --no-fund
+      - name: Measure build with no external network
+        working-directory: source
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cpus=1 --memory=4g --memory-swap=4g -v "$PWD:/app" -w /app -e NEXT_TELEMETRY_DISABLED=1 -e NEXT_PUBLIC_SUPABASE_URL=https://example.invalid -e NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=synthetic-key node:22-bookworm bash -lc 'set -e; npm run build; echo BUILD_PEAK_BYTES=$(cat /sys/fs/cgroup/memory.peak); echo BUILD_ANON_FILE; awk '''$1=="anon"||$1=="file"{print}''' /sys/fs/cgroup/memory.stat; echo BUILD_CPU; cat /sys/fs/cgroup/cpu.stat'
+      - name: Measure start and idle with no external network
+        working-directory: source
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cpus=1 --memory=4g --memory-swap=4g -v "$PWD:/app" -w /app -e NEXT_TELEMETRY_DISABLED=1 -e NEXT_PUBLIC_SUPABASE_URL=https://example.invalid -e NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=synthetic-key node:22-bookworm bash -lc '
+            set -e
+            npm run start -- --hostname 127.0.0.1 &
+            for attempt in $(seq 1 40); do
+              if node -e "fetch("http://127.0.0.1:3000/").then(r=>{if(!r.ok)process.exit(1)})" >/dev/null 2>&1; then ready=1; break; fi
+              sleep 1
+            done
+            test "${ready:-0}" = 1
+            echo START_PEAK_BYTES=$(cat /sys/fs/cgroup/memory.peak)
+            echo START_CPU; cat /sys/fs/cgroup/cpu.stat
+            sleep 15
+            echo IDLE_CURRENT_BYTES=$(cat /sys/fs/cgroup/memory.current)
+            echo IDLE_CPU; cat /sys/fs/cgroup/cpu.stat
+            echo IDLE_ANON_FILE; awk '"'"'$1=="anon"||$1=="file"{print}'"'"' /sys/fs/cgroup/memory.stat
+            '
