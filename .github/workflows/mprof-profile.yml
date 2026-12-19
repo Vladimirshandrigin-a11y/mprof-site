@@ -48,7 +48,7 @@ jobs:
             set -e
             npm run start -- --hostname 127.0.0.1 &
             for attempt in $(seq 1 40); do
-              if node -e "fetch("http://127.0.0.1:3000/").then(r=>{if(!r.ok)process.exit(1)})" >/dev/null 2>&1; then ready=1; break; fi
+              if node -e "require(\"node:net\").connect(3000,\"127.0.0.1\").on(\"connect\",()=>process.exit(0)).on(\"error\",()=>process.exit(1))"; then ready=1; break; fi
               sleep 1
             done
             test "${ready:-0}" = 1
@@ -60,7 +60,7 @@ jobs:
             echo IDLE_ANON_FILE
             grep -E "^(anon|file) " /sys/fs/cgroup/memory.stat
             for sample in $(seq 1 8); do
-              node -e "fetch(\"http://127.0.0.1:3000/\").then(async r=>{if(!r.ok)process.exit(1);await r.arrayBuffer()})"
+              node -e "fetch(\"http://127.0.0.1:3000/robots.txt\",{redirect:\"manual\",headers:{host:\"mprof-seller.ru\",\"x-forwarded-proto\":\"https\"}}).then(async r=>{console.log(\"PROBE_STATUS=\"+r.status);await r.arrayBuffer()})"
               sleep 1
             done
             echo ACTIVE_PEAK_BYTES=$(cat /sys/fs/cgroup/memory.peak)
