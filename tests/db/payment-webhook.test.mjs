@@ -34,6 +34,7 @@ const gitShow = (sha, p) => {
 };
 
 // Переменные окружения только этого тестового процесса (ключи фиктивные).
+process.env.MPROF_LEGACY_RECONCILIATION = "enabled";
 process.env.YOOKASSA_SHOP_ID = "test-shop";
 process.env.YOOKASSA_SECRET_KEY = "test-secret";
 process.env.NEXT_PUBLIC_SUPABASE_URL = SUPABASE_URL;
