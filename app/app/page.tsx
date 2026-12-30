@@ -4345,7 +4345,7 @@ export default function AppPage() {
     checking: entitlementsChecking,
     checkFailed: entitlementsCheckFailed,
   });
-  // Возврат из ЮKassa (/app?payment=return): перечитываем права тем же recheck и
+  // Возврат из Robokassa (/app?payment=return): перечитываем права тем же recheck и
   // сообщаем об оплате только по подтверждённому росту доступа.
   const paymentReturn = usePaymentReturn({
     userId: user?.id ?? null,
@@ -4759,7 +4759,7 @@ body{margin:0;background:var(--void);color:var(--txt);font-family:var(--sans);li
   font-family:var(--sans);font-size:.86rem;line-height:1.5;color:var(--txt2)}
 .calc-op-pending span{flex:1 1 260px}
 .calc-op-pending-btn{flex:0 0 auto}
-/* Статус оплаты после возврата из ЮKassa (PaymentReturnNotice). */
+/* Статус оплаты после возврата из Robokassa (PaymentReturnNotice). */
 .pay-return{margin:0 0 1rem;display:flex;flex-wrap:wrap;align-items:center;gap:.6rem .9rem;
   padding:.75rem .9rem;border-radius:10px;border:1px solid var(--edge2);background:rgba(255,255,255,.03);
   font-family:var(--sans);font-size:.88rem;line-height:1.5;color:var(--txt2)}

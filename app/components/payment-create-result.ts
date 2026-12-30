@@ -3,16 +3,16 @@
 // текст для пользователя: сумма и тариф задаются сервером.
 //
 // Сервер сейчас отвечает (app/api/payment/create/route.ts):
-//   200 { ok:true, confirmationUrl }        — платёж создан, уходим в ЮKassa;
+//   200 { ok:true, confirmationUrl }        — платёж создан, уходим в Robokassa;
 //   200 payment_succeeded / 409 payment_canceled — терминальный результат;
 //   202 payment_in_progress                 — повторить то же намерение;
 //   409 reconciliation_required             — не создавать новый платёж;
 //   401 «Требуется авторизация» / «Недействительная сессия»;
-//   503 { code:"yookassa_not_configured" } — оплата не настроена на сервере;
+//   503 { code:"checkout_unavailable" } — оплата не настроена на сервере;
 //   500 / 502                               — не удалось создать подписку/платёж;
 //   400                                     — некорректный запрос.
 // 403 и 429 маршрут не возвращает, но их может отдать прокси хостинга.
-// Тексты ошибок сервера НЕ показываем: среди них технические («ЮKassa ответила
+// Тексты ошибок сервера НЕ показываем: среди них технические («Robokassa ответила
 // статусом …», имена переменных окружения). Причину называем только когда её
 // однозначно задаёт статус или код ответа; иначе — нейтральное сообщение.
 // ============================================================================
@@ -39,7 +39,9 @@ export type PaymentCreateOutcome = { redirect: string } | { message: string; ter
 function safeConfirmationUrl(v: unknown): string | null {
   if (typeof v !== "string" || !v) return null;
   try {
-    return new URL(v).protocol === "https:" ? v : null;
+    const url = new URL(v);
+    return url.origin === "https://auth.robokassa.ru" && url.pathname === "/Merchant/Index.aspx"
+      && !url.username && !url.password ? v : null;
   } catch {
     return null;
   }
@@ -65,6 +67,6 @@ export function paymentCreateOutcome(status: number, body: unknown): PaymentCrea
   }
   if (status === 401) return { message: PAY_MSG.sessionExpired };
   if (status === 429) return { message: PAY_MSG.tooMany };
-  if (status === 503 && b?.code === "yookassa_not_configured") return { message: PAY_MSG.unavailable };
+  if (status === 503 && b?.code === "checkout_unavailable") return { message: PAY_MSG.unavailable };
   return { message: PAY_MSG.failed };
 }

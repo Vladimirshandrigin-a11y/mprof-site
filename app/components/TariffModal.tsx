@@ -62,11 +62,11 @@ const TIER_DATA: Record<
 };
 
 export function TariffModal({ open, tier, context = null, onClose }: Props) {
-  // Реальная оплата через POST /api/payment/create → redirect в ЮKassa.
+  // Реальная оплата через POST /api/payment/create → redirect в Robokassa.
   const [loadingPlan, setLoadingPlan] = useState<TariffTier | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [newPurchasePlan, setNewPurchasePlan] = useState<TariffTier | null>(null);
-  // Запрос создания платежа уже идёт (или идёт переход в ЮKassa): второй не
+  // Запрос создания платежа уже идёт (или идёт переход в Robokassa): второй не
   // отправляем — ни повторным кликом, ни после закрытия и открытия окна.
   const payInFlight = useRef(false);
   const checkout = useRef<ReturnType<typeof createCheckoutController> | null>(null);
@@ -91,7 +91,7 @@ export function TariffModal({ open, tier, context = null, onClose }: Props) {
     },
   });
 
-  // «Назад» со страницы ЮKassa может вернуть страницу из bfcache в состоянии
+  // «Назад» со страницы Robokassa может вернуть страницу из bfcache в состоянии
   // перехода — снимаем его, чтобы продолжить прежнее платёжное намерение.
   useEffect(() => {
     const onPageShow = (e: PageTransitionEvent) => {
@@ -141,8 +141,8 @@ export function TariffModal({ open, tier, context = null, onClose }: Props) {
   const afterPayNote = (
     <p className="tm-after">
       {!AI_ANALYTICS_ENABLED && <>{AI_COMING_SOON}<br /></>}
-      После оплаты в ЮKassa вы вернётесь в M‑Prof: тариф включится автоматически,
-      как только ЮKassa подтвердит платёж. Статус и срок — в «Личном кабинете»; если
+      При открытых продажах после оплаты в Robokassa вы вернётесь в M‑Prof: тариф включится автоматически,
+      как только Robokassa подтвердит платёж. Статус и срок — в «Личном кабинете»; если
       статус не обновился, обновите страницу. Оплачивая, вы принимаете{" "}
       <a href="/offer" target="_blank" rel="noopener noreferrer">
         условия оферты
@@ -151,7 +151,7 @@ export function TariffModal({ open, tier, context = null, onClose }: Props) {
     </p>
   );
 
-  // Создаёт платёж на бэкенде и редиректит в ЮKassa. Сумма и провайдер —
+  // Создаёт платёж на бэкенде и редиректит в Robokassa. Сумма и провайдер —
   // на сервере (PLAN_PRICING); сюда приходит только confirmationUrl. Какой
   // тариф оплачивать — приходит из нажатой кнопки (payPlan).
   const handlePay = async (payPlan: TariffTier, newPurchase = false) => {
@@ -173,7 +173,7 @@ export function TariffModal({ open, tier, context = null, onClose }: Props) {
     }
     const { outcome } = result;
     if ("redirect" in outcome) {
-      // Уходим на страницу оплаты ЮKassa — loadingPlan и защиту от повтора не снимаем.
+      // Уходим на страницу оплаты Robokassa — loadingPlan и защиту от повтора не снимаем.
       window.location.href = outcome.redirect;
       return;
     }
