@@ -25,7 +25,8 @@
 // ============================================================================
 
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { PLAN_PRICING, type PaymentPlan, type YooKassaPayment, type YooKassaRefund } from "./yookassa";
+import { PLAN_PRICING, type PaymentPlan } from "./pricing";
+import type { YooKassaPayment, YooKassaRefund } from "./yookassa";
 
 const SUB_COLS = "id, user_id, plan, status, starts_at, expires_at, provider, provider_payment_id";
 

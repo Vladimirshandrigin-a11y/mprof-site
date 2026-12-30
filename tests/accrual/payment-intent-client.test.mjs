@@ -6,7 +6,7 @@ import { paymentIntentClient as C, paymentCreateResult as R } from './helpers/mo
 const USER_A = '12345678-1234-4234-8234-123456789abc';
 const USER_B = '87654321-4321-4321-8321-cba987654321';
 const TOKEN = 'opaque-runtime-token-do-not-store';
-const confirmationUrl = 'https://yoomoney.ru/checkout/test';
+const confirmationUrl = 'https://auth.robokassa.ru/Merchant/Index.aspx?InvId=5';
 const pending = () => ({ status: 200, body: { ok: true, confirmationUrl } });
 function memory() {
   const values = new Map();

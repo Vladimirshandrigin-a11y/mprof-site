@@ -3,12 +3,16 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, beforeEach, describe, it } from 'node:test';
-import { buildRequire, payTestEnv, read, runScript } from './helpers/pay-db.mjs';
+import { payTestEnv, read, runScript } from './helpers/pay-db.mjs';
 import { installFetch, userJwt, SERVICE_KEY, SUPABASE_URL } from './helpers/fetch-stub.mjs';
 process.env.YOOKASSA_SHOP_ID='test-shop';process.env.YOOKASSA_SECRET_KEY='test-secret';
 process.env.NEXT_PUBLIC_SUPABASE_URL=SUPABASE_URL;process.env.SUPABASE_SERVICE_ROLE_KEY=SERVICE_KEY;
 process.env.NEXT_PUBLIC_SITE_URL='https://mprof.test';
-const CREATE=buildRequire('./api/payment/create/route.js');
+import { legacyCheckout } from './helpers/retired-checkout.mjs';
+const CREATE = { POST: req => legacyCheckout(req, (id, reqStub) => {
+  if (reqStub.method === 'POST') net.state.log.push({ url: 'https://checkout.invalid/payments', ...reqStub });
+  return net.state.yookassa(id, reqStub);
+}) };
 const migration=read('supabase/migrations/20261125155702_payment_intents.sql');
 const {freshDb}=payTestEnv();const net=installFetch();after(()=>net.restore());
 let db,payments,postCount,loseProviderResponse;
@@ -38,7 +42,7 @@ describe('DAY5 durable payment intents',()=>{
   const u=await db.user(),intent=randomUUID();const a=await create(u,plan,intent),b=await create(u,plan,intent);
   assert.equal(a.status,200);assert.equal(a.body.amount,amount);assert.equal(a.body.subscriptionId,b.body.subscriptionId);assert.equal(a.body.confirmationUrl,b.body.confirmationUrl);
   assert.equal(a.cache,'no-store');assert.equal(postCount,1);assert.equal(payments.size,1);assert.deepEqual(await counts(),{orders:1,intents:1});
-  const request=net.state.log.find(r=>r.url==='https://api.yookassa.ru/v3/payments'&&r.method==='POST');
+  const request=net.state.log.find(r=>r.url==='https://checkout.invalid/payments'&&r.method==='POST');
   assert.deepEqual(request.body.amount,{value:amount+'.00',currency:'RUB'});assert.equal(request.body.capture,true);assert.equal(request.body.save_payment_method,undefined);
  });
  it('parallel double click creates one order/payment; second request waits on a fenced lease',async()=>{
@@ -53,7 +57,7 @@ describe('DAY5 durable payment intents',()=>{
   const u=await db.user(),id=randomUUID();loseProviderResponse=true;
   assert.equal((await create(u,'single',id)).status,502);const retry=await create(u,'single',id);assert.equal(retry.status,200);
   assert.equal(postCount,2);assert.equal(payments.size,1);assert.deepEqual(await counts(),{orders:1,intents:1});
-  const calls=net.state.log.filter(r=>r.method==='POST'&&r.url==='https://api.yookassa.ru/v3/payments');assert.equal(calls[0].headers['idempotence-key'],calls[1].headers['idempotence-key']);assert.deepEqual(calls[0].body,calls[1].body);
+  const calls=net.state.log.filter(r=>r.method==='POST'&&r.url==='https://checkout.invalid/payments');assert.equal(calls[0].headers['idempotence-key'],calls[1].headers['idempotence-key']);assert.deepEqual(calls[0].body,calls[1].body);
  });
  it('lost complete COMMIT response replays bound payment and never issues a new POST',async()=>{
   const u=await db.user(),id=randomUUID();let lost=false;net.state.dropAfterCommit=req=>req.path==='/rest/v1/rpc/complete_payment_intent'&&!lost&&(lost=true);

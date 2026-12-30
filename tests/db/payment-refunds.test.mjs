@@ -11,6 +11,7 @@ const payments = new Map();
 const refunds = new Map();
 let db;
 
+process.env.MPROF_LEGACY_RECONCILIATION = "enabled";
 process.env.YOOKASSA_SHOP_ID = "test-shop";
 process.env.YOOKASSA_SECRET_KEY = "test-secret";
 process.env.NEXT_PUBLIC_SUPABASE_URL = SUPABASE_URL;
@@ -24,7 +25,8 @@ function providerObject(objects, id) {
 
 before(async () => {
   db = await freshDb({ fullSchema: true, migrated: false,
-    extraMigrations: [read("supabase/migrations/20261214193000_yookassa_webhook_exceptions.sql")] });
+    extraMigrations: [read("supabase/migrations/20261214193000_yookassa_webhook_exceptions.sql"),
+      read("supabase/migrations/20261230120000_robokassa_checkout.sql")] });
   net.state.pool = db.pool(12);
   net.state.yookassa = (id) => providerObject(payments, id);
   net.state.yookassaRefund = (id) => providerObject(refunds, id);
