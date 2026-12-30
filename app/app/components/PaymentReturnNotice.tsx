@@ -3,7 +3,7 @@
 import type { AccessGrowth } from "../lib/payment-return";
 import type { PaymentReturnStatus } from "../lib/usePaymentReturn";
 
-// Статус после возврата из ЮKassa (/app?payment=return). Успех показываем только
+// Статус после возврата из Robokassa (/app?payment=return). Успех показываем только
 // по подтверждённому росту доступа (см. app/app/lib/payment-return.ts), не по адресу.
 // Стили — .pay-return* в глобальных стилях app/app/page.tsx.
 

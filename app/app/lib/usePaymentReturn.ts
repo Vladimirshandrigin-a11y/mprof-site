@@ -14,7 +14,7 @@ import {
   type PaymentReturnPhase,
 } from "./payment-return";
 
-// Возврат из ЮKassa на /app?payment=return: статус оплаты по правам доступа.
+// Возврат из Robokassa на /app?payment=return: статус оплаты по правам доступа.
 // Логика и правила — в ./payment-return.ts; здесь только привязка к странице:
 // права и recheck — из useEntitlements, таймеры снимаются при размонтировании.
 

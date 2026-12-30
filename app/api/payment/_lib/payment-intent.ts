@@ -1,5 +1,5 @@
-import type { YooKassaPayment, PaymentPlan } from "./yookassa";
-import { PLAN_PRICING } from "./yookassa";
+import type { YooKassaPayment } from "./yookassa";
+import { PLAN_PRICING, type PaymentPlan } from "./pricing";
 
 export const PAYMENT_INTENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export type PaymentIntentClaim = {

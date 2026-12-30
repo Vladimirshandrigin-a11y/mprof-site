@@ -1,0 +1,9 @@
+# Candidate include for nginx http context. The existing private mTLS REST
+# location must enforce: if ($mprof_rest_request_allowed = 0) { return 403; }
+# Keep its certificate, pinned serial, source IP, and existing upstream.
+map "$request_method|$request_uri" $mprof_rest_request_allowed {
+    default 0;
+    "~^POST[|]/rest/v1/rpc/(claim_robokassa_invoice|grant_robokassa_payment)$" 1;
+    "~^(GET|HEAD)[|]/rest/v1/" 1;
+    "~^POST[|]/rest/v1/rpc/(save_manual_calculation_operation|save_calculation_operation|save_api_calculation_operation|calculation_operation_status|api_calculation_operation_status)$" 1;
+}

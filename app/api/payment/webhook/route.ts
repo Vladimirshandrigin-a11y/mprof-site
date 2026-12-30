@@ -47,6 +47,10 @@ const PAYMENT_EVENTS = new Set(["payment.succeeded", "payment.canceled", "paymen
 const OBJECT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 export async function POST(req: NextRequest) {
+  // Retain the old verification path for historical liabilities, disabled by default.
+  if (process.env.MPROF_PAYMENT_CUTOVER_HOLD === "true" || process.env.MPROF_LEGACY_RECONCILIATION !== "enabled") {
+    return NextResponse.json({ ok: false, code: "legacy_disabled" }, { status: 503, headers: NO_STORE });
+  }
   let rawBody: unknown;
   try {
     rawBody = await req.json();
